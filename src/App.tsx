@@ -153,6 +153,7 @@ export default function App() {
   const [chartPayload, setChartPayload] = useState<ChartPayload | null>(null);
   const [chartCountdown, setChartCountdown] = useState<number>(60);
   const [activeIndicators, setActiveIndicators] = useState<ActiveChartIndicator[]>([]);
+  const [uploadingIndicator, setUploadingIndicator] = useState<boolean>(false);
   const [alertsList, setAlertsList] = useState<AlertEntry[]>([]);
   const [watchState, setWatchState] = useState<WatchStatePayload>(DEFAULT_WATCH_STATE);
   const [watchPanelOpen, setWatchPanelOpen] = useState<boolean>(false);
@@ -753,6 +754,73 @@ export default function App() {
     indSyncLockUntilRef.current = Date.now() + 8000;
     setActiveIndicators(next);
     void dispatchCommand('indicators_set', { indicators: next });
+  };
+
+  const handleUploadIndicatorFile = async (file: File) => {
+    const fname = (file.name || '').trim();
+    const low = fname.toLowerCase();
+    if (!low.endsWith('.mq5') && !low.endsWith('.ex5')) {
+      setErrorMsg('اختر ملف مؤشر MT5 بصيغة .mq5 أو .ex5');
+      return;
+    }
+    if (file.size <= 0 || file.size > 2 * 1024 * 1024) {
+      setErrorMsg('حجم ملف المؤشر يجب أن يكون بين 1 بايت و 2 ميجابايت');
+      return;
+    }
+    setUploadingIndicator(true);
+    setErrorMsg('');
+    try {
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const res = String(reader.result || '');
+          const idx = res.indexOf(',');
+          resolve(idx >= 0 ? res.slice(idx + 1) : res);
+        };
+        reader.onerror = () => reject(new Error('تعذر قراءة ملف المؤشر'));
+        reader.readAsDataURL(file);
+      });
+
+      if (b64.length <= 22000) {
+        const cmdId = await dispatchCommand('upload_indicator', { filename: fname, data_b64: b64 });
+        if (!cmdId) return;
+        const resp = await waitForCmdResp(cmdId, 25000);
+        if (resp && !resp.ok) {
+          setErrorMsg(resp.error || 'تعذر تشغيل ملف المؤشر على الكمبيوتر/MT5');
+          return;
+        }
+      } else {
+        const chunkSize = 20000;
+        const totalChunks = Math.ceil(b64.length / chunkSize);
+        const uploadId = `ind_${Date.now()}`;
+        for (let ci = 0; ci < totalChunks; ci++) {
+          const chunkStr = b64.slice(ci * chunkSize, (ci + 1) * chunkSize);
+          const cmdId = await sendRoomCommand(roomId, 'upload_indicator_chunk', {
+            upload_id: uploadId,
+            chunk_idx: ci,
+            total_chunks: totalChunks,
+            filename: fname,
+            data_b64: chunkStr,
+          });
+          const resp = await waitForCmdResp(cmdId, 25000);
+          if (resp && !resp.ok) {
+            setErrorMsg(resp.error || 'فشل إرسال جزء من ملف المؤشر');
+            return;
+          }
+        }
+      }
+
+      showToast(`✅ تمت إضافة وتشغيل المؤشر (${fname}) على MT5 واللوحة`);
+      if (!chartActive) {
+        chartSyncLockUntilRef.current = Date.now() + 5000;
+        setChartActive(true);
+        void dispatchCommand('chart_start', { tf: chartTf });
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUploadingIndicator(false);
+    }
   };
 
   const watchActiveCount = useMemo(
@@ -1674,6 +1742,8 @@ export default function App() {
               const next = activeIndicators.filter((x) => x.id !== id);
               updateActiveIndicators(next);
             }}
+            onUploadIndicatorFile={handleUploadIndicatorFile}
+            uploadingIndicator={uploadingIndicator}
           />
         )}
 

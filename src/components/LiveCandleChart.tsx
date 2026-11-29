@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { BellRing, Eye, EyeOff, Layers, Play, Plus, RefreshCw, RotateCcw, Square, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { BellRing, Clock, Eye, EyeOff, FileUp, Layers, Play, Plus, RefreshCw, RotateCcw, Square, X, ZoomIn, ZoomOut } from 'lucide-react';
 
 export interface Mt5IndicatorMeta {
   id: string;
@@ -37,6 +37,7 @@ export interface ChartPayload {
   bid: number;
   ask: number;
   updated: string;
+  candle_close_ts?: number;
   candles: [number, number, number, number, number, number][];
   indicators?: ChartIndicatorSeries[];
 }
@@ -112,6 +113,38 @@ interface LiveCandleChartProps {
   onAddIndicator: (ind: Mt5IndicatorMeta) => void;
   onToggleIndicator: (id: string) => void;
   onRemoveIndicator: (id: string) => void;
+  onUploadIndicatorFile?: (file: File) => void | Promise<void>;
+  uploadingIndicator?: boolean;
+}
+
+const TF_SECONDS_MAP: Record<string, number> = {
+  M1: 60,
+  M5: 300,
+  M15: 900,
+  M30: 1800,
+  H1: 3600,
+  H4: 14400,
+  D1: 86400,
+};
+
+function formatCandleCloseCountdown(closeTs: number | undefined, tfName: string, nowSec: number, hasCandles: boolean): string {
+  const tfSec = TF_SECONDS_MAP[tfName] || 900;
+  let rem: number;
+  if (typeof closeTs === 'number' && closeTs > 0) {
+    const r = Math.floor(closeTs - nowSec);
+    if (r < -(tfSec * 3)) return 'مغلق';
+    rem = Math.max(0, r);
+  } else {
+    if (tfSec > 3600 || !hasCandles) return '';
+    rem = tfSec - (nowSec % tfSec);
+  }
+  const h = Math.floor(rem / 3600);
+  const m = Math.floor((rem % 3600) / 60);
+  const s = rem % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export default function LiveCandleChart({
@@ -135,18 +168,37 @@ export default function LiveCandleChart({
   onAddIndicator,
   onToggleIndicator,
   onRemoveIndicator,
+  onUploadIndicatorFile,
+  uploadingIndicator = false,
 }: LiveCandleChartProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [candleWidth, setCandleWidth] = useState<number>(10);
   const [viewOffset, setViewOffset] = useState<number>(0);
   const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
   const [selectedIndId, setSelectedIndId] = useState<string>('');
+  const [showWatchTrades, setShowWatchTrades] = useState<boolean>(true);
+  const [clockNowSec, setClockNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
   const dragRef = useRef<{ x: number; offset: number } | null>(null);
 
   const candles = payload?.candles || [];
   const digits = Math.max(0, Math.min(6, payload?.digits ?? 2));
   const bid = payload?.bid ?? 0;
   const ask = payload?.ask ?? 0;
+
+  useEffect(() => {
+    if (!candles.length) return;
+    setClockNowSec(Math.floor(Date.now() / 1000));
+    const t = window.setInterval(() => {
+      setClockNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [candles.length]);
+
+  const candleCloseCountdown = useMemo(
+    () => formatCandleCloseCountdown(payload?.candle_close_ts, payload?.tf || selectedTf, clockNowSec, candles.length > 0),
+    [payload?.candle_close_ts, payload?.tf, selectedTf, clockNowSec, candles.length]
+  );
 
   useEffect(() => {
     if (mt5Indicators.length > 0 && (!selectedIndId || !mt5Indicators.some((x) => x.id === selectedIndId))) {
@@ -494,7 +546,7 @@ export default function LiveCandleChart({
         }
       }
 
-      // Live Bid line
+      // Live Bid line + Candle close countdown badge
       if (bid > 0 && bid >= pMin && bid <= pMax) {
         const yb = yOf(bid);
         ctx.strokeStyle = '#38BDF8';
@@ -510,36 +562,54 @@ export default function LiveCandleChart({
         ctx.textAlign = 'left';
         ctx.font = '11px monospace';
         ctx.fillText(bid.toFixed(digits), w - padR + 6, yb + 4);
+        if (candleCloseCountdown) {
+          const cTop = Math.min(padT + mainH - 16, yb + 10);
+          ctx.fillStyle = '#1E293B';
+          ctx.fillRect(w - padR + 2, cTop, padR - 4, 15);
+          ctx.fillStyle = '#FBBF24';
+          ctx.font = 'bold 10px monospace';
+          ctx.fillText(`⏱ ${candleCloseCountdown}`, w - padR + 5, cTop + 11);
+        }
+      } else if (candleCloseCountdown) {
+        const cTop = padT + mainH - 16;
+        ctx.fillStyle = '#1E293B';
+        ctx.fillRect(w - padR + 2, cTop, padR - 4, 15);
+        ctx.fillStyle = '#FBBF24';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`⏱ ${candleCloseCountdown}`, w - padR + 5, cTop + 11);
       }
 
       // Draw Active Smart Trade Watcher Zones & Levels for current symbol
-      const symUp = (payload?.symbol || '').toUpperCase();
-      for (const wp of watchPlans) {
-        if (!wp.active || wp.symbol.toUpperCase() !== symUp) continue;
-        if (wp.state === 'cancelled' || wp.state === 'done' || wp.state === 'sl') continue;
-        const zlo = wp.zone_lo;
-        const zhi = wp.zone_hi;
-        if (typeof zlo === 'number' && typeof zhi === 'number' && zhi - zlo > 1e-9 && zhi >= pMin && zlo <= pMax) {
-          const y1 = yOf(Math.min(zhi, pMax));
-          const y2 = yOf(Math.max(zlo, pMin));
-          ctx.fillStyle = 'rgba(124, 58, 237, 0.20)';
-          ctx.fillRect(padL, y1, plotW, Math.max(2, y2 - y1));
-        }
-        for (const lv of wp.levels || []) {
-          if (typeof lv.price !== 'number' || lv.price < pMin || lv.price > pMax) continue;
-          const yy = yOf(lv.price);
-          ctx.strokeStyle = lv.color || '#A78BFA';
-          ctx.lineWidth = 1.6;
-          ctx.setLineDash([8, 4]);
-          ctx.beginPath();
-          ctx.moveTo(padL, yy);
-          ctx.lineTo(w - padR, yy);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.fillStyle = lv.color || '#A78BFA';
-          ctx.font = 'bold 11px sans-serif';
-          ctx.textAlign = 'left';
-          ctx.fillText(`${lv.label} ${lv.price.toFixed(digits)}`, padL + 8, yy - 4);
+      if (showWatchTrades) {
+        const symUp = (payload?.symbol || '').toUpperCase();
+        for (const wp of watchPlans) {
+          if (!wp.active || wp.symbol.toUpperCase() !== symUp) continue;
+          if (wp.state === 'cancelled' || wp.state === 'done' || wp.state === 'sl') continue;
+          const zlo = wp.zone_lo;
+          const zhi = wp.zone_hi;
+          if (typeof zlo === 'number' && typeof zhi === 'number' && zhi - zlo > 1e-9 && zhi >= pMin && zlo <= pMax) {
+            const y1 = yOf(Math.min(zhi, pMax));
+            const y2 = yOf(Math.max(zlo, pMin));
+            ctx.fillStyle = 'rgba(124, 58, 237, 0.20)';
+            ctx.fillRect(padL, y1, plotW, Math.max(2, y2 - y1));
+          }
+          for (const lv of wp.levels || []) {
+            if (typeof lv.price !== 'number' || lv.price < pMin || lv.price > pMax) continue;
+            const yy = yOf(lv.price);
+            ctx.strokeStyle = lv.color || '#A78BFA';
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([8, 4]);
+            ctx.beginPath();
+            ctx.moveTo(padL, yy);
+            ctx.lineTo(w - padR, yy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = lv.color || '#A78BFA';
+            ctx.font = 'bold 11px sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText(`${lv.label} ${lv.price.toFixed(digits)}`, padL + 8, yy - 4);
+          }
         }
       }
 
@@ -562,7 +632,7 @@ export default function LiveCandleChart({
     draw();
     window.addEventListener('resize', draw);
     return () => window.removeEventListener('resize', draw);
-  }, [candles, digits, bid, candleWidth, viewOffset, hoverPos, selectedTf, visibleIndicatorSeries, watchPlans, payload?.symbol]);
+  }, [candles, digits, bid, candleWidth, viewOffset, hoverPos, selectedTf, visibleIndicatorSeries, watchPlans, payload?.symbol, showWatchTrades, candleCloseCountdown]);
 
   const formatTime = (sec: number) => {
     const d = new Date(sec * 1000);
@@ -619,6 +689,18 @@ export default function LiveCandleChart({
               </span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setShowWatchTrades((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors ${
+              showWatchTrades
+                ? 'bg-teal-700 text-white hover:bg-teal-600'
+                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            {showWatchTrades ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span>{showWatchTrades ? 'صفقات المراقب: ظاهرة' : 'صفقات المراقب: مخفية'}</span>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5" dir="ltr">
@@ -684,6 +766,30 @@ export default function LiveCandleChart({
             <RefreshCw className="w-3.5 h-3.5" />
             <span>جلب مؤشرات المنصة</span>
           </button>
+          {onUploadIndicatorFile && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".mq5,.ex5"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) void onUploadIndicatorFile(file);
+                }}
+              />
+              <button
+                type="button"
+                disabled={uploadingIndicator}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <FileUp className="w-3.5 h-3.5" />
+                <span>{uploadingIndicator ? 'جاري رفع وتشغيل المؤشر...' : 'إضافة ملف مؤشر (MQ5/EX5)'}</span>
+              </button>
+            </>
+          )}
           <select
             value={selectedIndId}
             onChange={(e) => setSelectedIndId(e.target.value)}
@@ -766,10 +872,18 @@ export default function LiveCandleChart({
             <span>اسحب للتحريك، واستخدم عجلة الفأرة للتكبير والتصغير</span>
           )}
         </div>
-        <div className={chartActive ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
-          {chartActive
-            ? `بث مباشر • تحديث تلقائي كل 60 ثانية (المتبقي: ${countdownSec}ث)`
-            : 'متوقف — لا يتم نقل بيانات (توفير الاستهلاك)'}
+        <div className="flex items-center gap-3">
+          {candleCloseCountdown && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 text-amber-300 font-mono-num">
+              <Clock className="w-3 h-3" />
+              <span>الشمعة: {candleCloseCountdown}</span>
+            </span>
+          )}
+          <div className={chartActive ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+            {chartActive
+              ? `بث مباشر • تحديث كل 60ث (${countdownSec}ث)`
+              : 'متوقف — لا يتم نقل بيانات'}
+          </div>
         </div>
       </div>
 

@@ -22,7 +22,10 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.text.InputType
+import android.util.Base64
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -33,15 +36,23 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.OverScroller
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.tabs.TabLayout
@@ -65,6 +76,7 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -128,6 +140,19 @@ class MainActivity : AppCompatActivity() {
             "لمس + شمعة رفض"
         )
         private val WATCH_MODE_KEYS = listOf("ai", "auto", "touch", "reject")
+        private val MIRROR_OBJ_TYPES = listOf(
+            "H" to "خطوط أفقية",
+            "V" to "خطوط رأسية",
+            "T" to "خطوط اتجاه",
+            "R" to "مستطيلات / مناطق",
+            "X" to "نصوص",
+            "A" to "أسهم / علامات"
+        )
+        private val MIRROR_STYLE_OPTIONS = listOf("line", "dots", "hist")
+        private val MIRROR_COLOR_PALETTE = listOf(
+            "#F59E0B", "#38BDF8", "#A855F7", "#EC4899", "#22C55E",
+            "#FB7185", "#14B8A6", "#EAB308", "#FFFFFF", "#EF4444", "#60A5FA", "#FB923C"
+        )
 
         private const val TAB_CONTROL = 0
         private const val TAB_CHART = 1
@@ -163,7 +188,8 @@ class MainActivity : AppCompatActivity() {
         val name: String,
         val mt5Path: String = "",
         val category: String = "overlay",
-        val source: String = "builtin"
+        val source: String = "builtin",
+        val group: String = ""
     )
 
     data class ActiveIndicatorItem(
@@ -177,7 +203,9 @@ class MainActivity : AppCompatActivity() {
 
     data class IndicatorLineSeries(
         val colorHex: String,
-        val values: List<Double?>
+        val values: List<Double?>,
+        val style: String = "line",
+        val width: Float = 1.6f
     )
 
     data class ChartIndicatorData(
@@ -187,12 +215,45 @@ class MainActivity : AppCompatActivity() {
         val visible: Boolean,
         val colorHex: String,
         val style: String,
+        val width: Float,
         val values: List<Double?>,
         val extraLines: List<IndicatorLineSeries>,
         val histogram: List<Double?>,
         val levels: List<Double>,
         val minVal: Double?,
         val maxVal: Double?
+    )
+
+    data class MirrorObjItem(
+        val tag: String,
+        val name: String,
+        val t1: Long,
+        val p1: Double,
+        val t2: Long,
+        val p2: Double,
+        val colorHex: String,
+        val width: Int = 1,
+        val style: Int = 0,
+        val ray: Boolean = false,
+        val fill: Boolean = false,
+        val text: String = ""
+    )
+
+    data class MirrorBufCfg(
+        val key: String,
+        val bi: Int,
+        var vis: Boolean,
+        var colorHex: String,
+        var width: Float,
+        var style: String
+    )
+
+    data class MirrorGroupCfg(
+        val key: String,
+        val win: Int,
+        val name: String,
+        var vis: Boolean,
+        val bufs: MutableList<MirrorBufCfg>
     )
 
     data class WatchChartLevel(
@@ -221,7 +282,8 @@ class MainActivity : AppCompatActivity() {
         val brief: String,
         val unsupported: List<String>,
         val notes: List<String>,
-        val levels: List<WatchChartLevel>
+        val levels: List<WatchChartLevel>,
+        val hiddenOnChart: Boolean = false
     )
 
     data class AlertEntry(
@@ -271,6 +333,11 @@ class MainActivity : AppCompatActivity() {
     // Chart streaming & indicators state
     private var chartStreaming = false
     private var chartCountdownSec = CHART_REFRESH_SEC
+    private var chartCloseTs = 0L
+    private var showWatchOnChart = true
+    private var chartFullscreen = false
+    private var lastInspectedBar: CandleBar? = null
+    private var lastInspectedHover = false
     private var selectedChartTf = "M15"
     private var chartSymbol = "XAUUSD"
     private var chartDigits = 2
@@ -279,10 +346,24 @@ class MainActivity : AppCompatActivity() {
     private var chartUpdatedAt = ""
     private var chartBars = emptyList<CandleBar>()
     private var chartIndicators = emptyList<ChartIndicatorData>()
+    private var mirrorObjects = emptyList<MirrorObjItem>()
     private var mt5IndicatorItems = DEFAULT_MT5_INDICATORS.map {
         Mt5IndicatorMeta(id = it.first, name = it.second, category = it.third)
     }.toMutableList()
+    private var stdIndicatorItems = mt5IndicatorItems.toMutableList()
+    private var customIndicatorItems = mutableListOf<Mt5IndicatorMeta>()
     private var activeIndicators = mutableListOf<ActiveIndicatorItem>()
+
+    // MT5 Mirror & Custom Indicators Sync State
+    private var mirrorOn = false
+    private var mirrorShow = true
+    private var mirrorObjShow = true
+    private var mirrorObjTypes = mutableMapOf("H" to true, "V" to true, "T" to true, "R" to true, "X" to true, "A" to true)
+    private var mirrorCatalog = mutableListOf<MirrorGroupCfg>()
+    private var mirrorStateTxt = ""
+    private var indHintTxt = ""
+    @Volatile private var mirrorSyncLockUntilMs = 0L
+    @Volatile private var watchChartVisLockUntilMs = 0L
 
     private var symbolItems = mutableListOf("XAUUSD")
     private var providerItems = DEFAULT_PROVIDERS.toMutableList()
@@ -292,6 +373,8 @@ class MainActivity : AppCompatActivity() {
     private var presetItems = mutableListOf(COPY_BLOCK_PRESET)
 
     // Header / Feedback / Status Views
+    private lateinit var headerView: LinearLayout
+    private lateinit var headerDividerView: View
     private lateinit var tvPcHeader: TextView
     private lateinit var tvChannelBadge: TextView
     private lateinit var tvMt5Status: TextView
@@ -304,6 +387,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvFeedbackSub: TextView
     private lateinit var tabLayout: TabLayout
     private val tabContainers = mutableListOf<View>()
+    private lateinit var indicatorPickerLauncher: ActivityResultLauncher<Array<String>>
 
     // Tab 0: Control views
     private lateinit var spSymbol: Spinner
@@ -330,19 +414,40 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStop: MaterialButton
 
     // Tab 1: Live Chart views + Smart Trade Watcher
+    private lateinit var chartTabScroll: ScrollView
+    private lateinit var chartTabRoot: LinearLayout
+    private lateinit var chartCtrlContainer: LinearLayout
+    private lateinit var chartFsTopBar: LinearLayout
+    private lateinit var tvChartFsHud: TextView
+    private lateinit var btnFsWatchVis: MaterialButton
+    private lateinit var btnFsAutoScale: MaterialButton
     private lateinit var btnChartStart: MaterialButton
     private lateinit var btnChartStop: MaterialButton
     private lateinit var btnWatchToggle: MaterialButton
+    private lateinit var btnWatchChartVis: MaterialButton
+    private lateinit var btnAutoScale: MaterialButton
+    private lateinit var btnFullscreenChart: MaterialButton
+    private lateinit var btnChartOverlayFs: MaterialButton
     private lateinit var tvChartTimer: TextView
     private lateinit var tvChartHud: TextView
     private lateinit var chartCard: MaterialCardView
     private lateinit var chartView: CandleChartView
     private val chartTfButtons = mutableMapOf<String, MaterialButton>()
     private lateinit var btnFetchIndicators: MaterialButton
+    private lateinit var btnUploadIndicator: MaterialButton
     private lateinit var spMt5Indicator: Spinner
     private lateinit var btnAddIndicator: MaterialButton
+    private lateinit var spCustomIndicator: Spinner
+    private lateinit var btnAddCustomIndicator: MaterialButton
+    private lateinit var tvCustomIndCount: TextView
+    private lateinit var btnMirrorToggle: MaterialButton
+    private lateinit var btnMirrorShow: MaterialButton
+    private lateinit var btnMirrorSettings: MaterialButton
+    private lateinit var tvMirrorState: TextView
+    private lateinit var tvIndHint: TextView
+    private var mirrorDialogHost: LinearLayout? = null
     private lateinit var indChipsRow: LinearLayout
-    private lateinit var watchPanelScroll: ScrollView
+    private lateinit var watchPanelScroll: LinearLayout
     private lateinit var tvWatchStatus: TextView
     private lateinit var tvWatchRemoteMsg: TextView
     private lateinit var btnWatchRunStop: MaterialButton
@@ -423,6 +528,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val candleCloseTickRunnable = object : Runnable {
+        override fun run() {
+            if (!pollingActive) return
+            if (chartBars.isNotEmpty() && ::chartView.isInitialized) {
+                refreshChartHudText()
+                chartView.invalidate()
+            }
+            mainHandler.postDelayed(this, 1000)
+        }
+    }
+
     private val watchTickRunnable = object : Runnable {
         override fun run() {
             if (!pollingActive) return
@@ -435,6 +551,21 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor(COL_HEADER)
         window.navigationBarColor = Color.parseColor(COL_BG)
+        indicatorPickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                handlePickedIndicatorUri(uri)
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (chartFullscreen) {
+                    setChartFullscreen(false)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
         loadPrefs()
         buildUi()
         applyPrefsToSettingsUi()
@@ -448,6 +579,8 @@ class MainActivity : AppCompatActivity() {
         mainHandler.post(pollRunnable)
         mainHandler.removeCallbacks(watchTickRunnable)
         mainHandler.postDelayed(watchTickRunnable, 1000)
+        mainHandler.removeCallbacks(candleCloseTickRunnable)
+        mainHandler.postDelayed(candleCloseTickRunnable, 1000)
         if (normCode(pairCode).length >= 12 && connModeIdx != 2) {
             scanLocalNetworkAsync(silent = true)
         }
@@ -458,6 +591,7 @@ class MainActivity : AppCompatActivity() {
         pollingActive = false
         mainHandler.removeCallbacks(pollRunnable)
         mainHandler.removeCallbacks(watchTickRunnable)
+        mainHandler.removeCallbacks(candleCloseTickRunnable)
     }
 
     override fun onDestroy() {
@@ -465,6 +599,7 @@ class MainActivity : AppCompatActivity() {
         chartStreaming = false
         mainHandler.removeCallbacks(chartTickRunnable)
         mainHandler.removeCallbacks(watchTickRunnable)
+        mainHandler.removeCallbacks(candleCloseTickRunnable)
         mainHandler.removeCallbacks(pollRunnable)
         netExec.shutdownNow()
     }
@@ -583,6 +718,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor(COL_HEADER))
             setPadding(dp(14), dp(12), dp(14), dp(10))
         }
+        headerView = header
 
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -697,10 +833,11 @@ class MainActivity : AppCompatActivity() {
         root.addView(header)
 
         // Hairline Divider
-        root.addView(View(this).apply {
+        headerDividerView = View(this).apply {
             setBackgroundColor(Color.parseColor("#1E293B"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
-        })
+        }
+        root.addView(headerDividerView)
 
         // Modern Dark Tabs
         tabLayout = TabLayout(this).apply {
@@ -1026,27 +1163,47 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Tab 1: Live Interactive Candlestick Chart ----------
     private fun buildChartTab(): View {
+        chartTabScroll = ScrollView(this).apply {
+            isFillViewport = true
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        chartTabRoot = root
+
+        chartCtrlContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
-        // Start / Stop streaming row
+        // Start / Stop / Refresh row
         val ctrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnChartStart = makeBtn("📈 عرض الرسم البياني", "#059669") {
+        btnChartStart = makeBtn("📈 عرض الشارت", "#059669") {
             startChartStreaming()
         }
-        btnChartStop = makeBtn("⏹ إيقاف عرض الرسم البياني", "#DC2626") {
+        btnChartStop = makeBtn("⏹ إيقاف العرض", "#DC2626") {
             stopChartStreaming()
         }
-        listOf(btnChartStart, btnChartStop).forEach { b ->
+        val bRefreshNow = makeBtn("🔄 تحديث", "#0284C7") {
+            if (!chartStreaming) {
+                startChartStreaming()
+            } else {
+                chartCountdownSec = CHART_REFRESH_SEC
+                refreshChartFromPc(silent = false)
+            }
+        }
+        listOf(btnChartStart, btnChartStop, bRefreshNow).forEach { b ->
+            b.textSize = 11f
+            b.setPadding(dp(6), dp(6), dp(6), dp(6))
             b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(dp(3), 0, dp(3), dp(6))
+                setMargins(dp(2), 0, dp(2), dp(6))
             }
             ctrlRow.addView(b)
         }
-        root.addView(ctrlRow)
+        chartCtrlContainer.addView(ctrlRow)
 
         // All Timeframes Switcher (M1..D1)
         val tfScroll = HorizontalScrollView(this).apply {
@@ -1074,65 +1231,60 @@ class MainActivity : AppCompatActivity() {
             tfRow.addView(b)
         }
         tfScroll.addView(tfRow)
-        root.addView(tfScroll)
+        chartCtrlContainer.addView(tfScroll)
 
-        // Zoom + Manual Refresh + Smart Watcher Row
+        // Zoom + Auto-Scale + Reset + Fullscreen Row
         val zoomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val bZoomIn = makeBtn("🔍+", COL_SURFACE) { chartView.zoomBy(1.25f) }
         val bZoomOut = makeBtn("🔍-", COL_SURFACE) { chartView.zoomBy(0.8f) }
-        val bReset = makeBtn("↺ أحدث شمعة", COL_SURFACE) { chartView.resetView() }
-        val bRefreshNow = makeBtn("🔄 تحديث الآن", "#0284C7") {
-            if (!chartStreaming) {
-                startChartStreaming()
-            } else {
-                chartCountdownSec = CHART_REFRESH_SEC
-                refreshChartFromPc(silent = false)
-            }
-        }
-        listOf(bZoomIn, bZoomOut, bReset, bRefreshNow).forEach { b ->
+        btnAutoScale = makeBtn("⇕ تلقائي", COL_SURFACE) { chartView.resetPriceScale() }
+        val bReset = makeBtn("↺ أحدث", COL_SURFACE) { chartView.resetView() }
+        btnFullscreenChart = makeBtn("⛶ ملء الشاشة", "#0F766E") { setChartFullscreen(true) }
+        listOf(bZoomIn, bZoomOut, btnAutoScale, bReset, btnFullscreenChart).forEach { b ->
             b.textSize = 11f
-            b.setPadding(dp(6), dp(6), dp(6), dp(6))
+            b.setPadding(dp(4), dp(6), dp(4), dp(6))
             b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 setMargins(dp(2), 0, dp(2), dp(6))
             }
             zoomRow.addView(b)
         }
-        root.addView(zoomRow)
+        chartCtrlContainer.addView(zoomRow)
 
-        // Smart Trade Watcher + Alerts Quick Bar
+        // Smart Trade Watcher + Show/Hide Watch Trades + Alerts Quick Bar
         val watchActionBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnWatchToggle = makeBtn("🎯 المراقب الذكي", "#7C3AED") {
             setWatchPanelOpen(!watchPanelVisible)
         }.apply {
             textSize = 11f
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
                 setMargins(dp(2), 0, dp(2), dp(6))
             }
         }
-        val bGoAlerts = makeBtn("🔔 شاشة التنبيهات", "#B45309") {
+        btnWatchChartVis = makeBtn("👁 صفقات المراقب", "#0F766E") {
+            toggleWatchTradesOnChart()
+        }.apply {
+            textSize = 11f
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                setMargins(dp(2), 0, dp(2), dp(6))
+            }
+        }
+        val bGoAlerts = makeBtn("🔔 التنبيهات", "#B45309") {
             tabLayout.getTabAt(TAB_ALERTS)?.select()
         }.apply {
             textSize = 11f
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply {
                 setMargins(dp(2), 0, dp(2), dp(6))
             }
         }
         watchActionBar.addView(btnWatchToggle)
+        watchActionBar.addView(btnWatchChartVis)
         watchActionBar.addView(bGoAlerts)
-        root.addView(watchActionBar)
+        chartCtrlContainer.addView(watchActionBar)
 
-        // Collapsible Smart Trade Watcher Panel (connected to PC AI TradeWatcher)
-        watchPanelScroll = buildWatchPanelView().apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                setMargins(0, 0, 0, dp(4))
-            }
-        }
-        root.addView(watchPanelScroll)
-
-        // MT5 Indicators Toolbar (Fetch MT5 list + Add + Show/Hide + Remove)
+        // MT5 Indicators Toolbar (Fetch MT5 list + Upload MQ5/EX5 + Add + Show/Hide + Remove)
         val indCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(COL_CARD))
@@ -1145,7 +1297,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        btnFetchIndicators = makeBtn("🔄 جلب المؤشرات", "#0369A1") {
+        btnFetchIndicators = makeBtn("🔄 جلب", "#0369A1") {
             sendAction("fetch_indicators", pullContentAfter = "lists", completionLabel = "تم جلب مؤشرات منصة MT5")
         }.apply {
             textSize = 11f
@@ -1163,18 +1315,124 @@ class MainActivity : AppCompatActivity() {
         refreshMt5IndicatorSpinner()
         btnAddIndicator = makeBtn("➕ إضافة", "#0D9488") {
             val pos = spMt5Indicator.selectedItemPosition
-            if (pos in mt5IndicatorItems.indices) {
-                addActiveIndicator(mt5IndicatorItems[pos])
+            if (pos in stdIndicatorItems.indices) {
+                addActiveIndicator(stdIndicatorItems[pos])
             }
         }.apply {
             textSize = 11f
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         indPickRow.addView(btnFetchIndicators)
         indPickRow.addView(spMt5Indicator)
         indPickRow.addView(btnAddIndicator)
         indCard.addView(indPickRow)
+
+        // Custom MT5 Indicators Picker Row ("مؤشراتي من المنصة")
+        val custIndRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, dp(5), 0, 0)
+            }
+        }
+        tvCustomIndCount = TextView(this).apply {
+            text = "🧩 مؤشراتي:"
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, dp(4), 0)
+        }
+        spCustomIndicator = Spinner(this).apply {
+            setBackgroundColor(Color.parseColor(COL_SURFACE))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(2), 0, dp(4), 0)
+            }
+        }
+        btnAddCustomIndicator = makeBtn("➕ تشغيل", "#B45309") {
+            val pos = spCustomIndicator.selectedItemPosition
+            if (pos in customIndicatorItems.indices) {
+                addActiveIndicator(customIndicatorItems[pos])
+            } else {
+                notifyActionCompleted(false, "لا توجد مؤشرات مخصصة", "اضغط 🔄 جلب أولاً أو ارفع ملف MQ5/EX5")
+            }
+        }.apply {
+            textSize = 11f
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        custIndRow.addView(tvCustomIndCount)
+        custIndRow.addView(spCustomIndicator)
+        custIndRow.addView(btnAddCustomIndicator)
+        indCard.addView(custIndRow)
+
+        btnUploadIndicator = makeBtn("📂 إضافة ملف مؤشر MT5 (.mq5 / .ex5)", "#4338CA") {
+            try {
+                indicatorPickerLauncher.launch(arrayOf("*/*"))
+            } catch (_: Throwable) {
+                notifyActionCompleted(false, "تعذر فتح منتقي الملفات")
+            }
+        }.apply {
+            textSize = 11f
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, dp(5), 0, 0)
+            }
+        }
+        indCard.addView(btnUploadIndicator)
+
+        // MT5 Chart Mirror Toolbar Row
+        val mirrorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, dp(5), 0, 0)
+            }
+        }
+        btnMirrorToggle = makeBtn("🪞 مرآة MT5: متوقفة", "#475569") {
+            mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+            mirrorOn = !mirrorOn
+            updateMirrorButtonsUi()
+            sendAction("mirror_toggle", pullContentAfter = "lists", completionLabel = if (mirrorOn) "تم تفعيل مرآة MT5" else "تم إيقاف مرآة MT5")
+            if (mirrorOn && !chartStreaming) startChartStreaming()
+        }.apply {
+            textSize = 10f
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                setMargins(0, 0, dp(3), 0)
+            }
+        }
+        btnMirrorShow = makeBtn("👁 المرآة: ظاهرة", "#0F766E") {
+            mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+            mirrorShow = !mirrorShow
+            updateMirrorButtonsUi()
+            sendAction("mirror_toggle_show", pullContentAfter = "chart", completionLabel = if (mirrorShow) "إظهار مؤشرات المرآة" else "إخفاء مؤشرات المرآة")
+        }.apply {
+            textSize = 10f
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(2), 0, dp(3), 0)
+            }
+        }
+        btnMirrorSettings = makeBtn("⚙ إعدادات المرآة", COL_SURFACE) {
+            openMirrorSettingsDialog()
+        }.apply {
+            textSize = 10f
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        mirrorRow.addView(btnMirrorToggle)
+        mirrorRow.addView(btnMirrorShow)
+        mirrorRow.addView(btnMirrorSettings)
+        indCard.addView(mirrorRow)
+
+        tvMirrorState = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 10f
+            setPadding(dp(2), dp(3), dp(2), 0)
+        }
+        indCard.addView(tvMirrorState)
 
         val chipsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -1188,21 +1446,43 @@ class MainActivity : AppCompatActivity() {
         }
         chipsScroll.addView(indChipsRow)
         indCard.addView(chipsScroll)
-        root.addView(indCard)
+
+        tvIndHint = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 10f
+            setPadding(dp(2), dp(3), dp(2), 0)
+        }
+        indCard.addView(tvIndHint)
+
+        chartCtrlContainer.addView(indCard)
+        refreshMt5IndicatorSpinner()
+        updateMirrorButtonsUi()
         renderIndicatorChips()
+
+        root.addView(chartCtrlContainer)
+
+        // Collapsible Smart Trade Watcher Panel (connected to PC AI TradeWatcher)
+        watchPanelScroll = buildWatchPanelView().apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, 0, 0, dp(4))
+            }
+        }
+        root.addView(watchPanelScroll)
 
         // Timer & Status Bar
         tvChartTimer = TextView(this).apply {
-            text = "⏹ البث متوقف — اضغط 'عرض الرسم البياني' للنقل من الكمبيوتر"
+            text = "⏹ البث متوقف — اضغط 'عرض الشارت' للنقل من الكمبيوتر"
             setTextColor(Color.parseColor(COL_TEXT_SECONDARY))
             textSize = 11f
             setPadding(dp(4), 0, dp(4), dp(4))
         }
         root.addView(tvChartTimer)
 
-        // OHLCV HUD Bar
+        // OHLCV HUD Bar + Candle Close Countdown
         tvChartHud = TextView(this).apply {
-            text = "اسحب للتحريك، قرّب بإصبعين للتكبير، وانقر على أي شمعة لمعاينة تفاصيلها"
+            text = "اسحب للتحريك بحرية، اسحب عمود السعر للتكبير، وانقر على شمعة للمعاينة"
             setBackgroundColor(Color.parseColor(COL_CARD))
             setTextColor(Color.parseColor(COL_ACCENT_CYAN))
             typeface = Typeface.MONOSPACE
@@ -1211,31 +1491,122 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(tvChartHud)
 
-        // Interactive Candlestick Canvas
+        // Interactive Candlestick Canvas Card (supports Fullscreen Top Bar HUD cleanly)
         chartCard = MaterialCardView(this).apply {
             radius = dp(12).toFloat()
             strokeColor = Color.parseColor("#1E293B")
             strokeWidth = dp(1)
             setCardBackgroundColor(Color.parseColor(COL_BG))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(380)).apply {
                 setMargins(0, dp(6), 0, 0)
             }
         }
-        chartView = CandleChartView(this) { bar, isHover ->
-            val d = chartDigits.coerceIn(0, 6)
-            val fmt = "%.${d}f"
-            val tStr = formatUnixTime(bar.timeSec, selectedChartTf)
-            val tag = if (isHover) "📍" else "●"
-            tvChartHud.text = "$tag $chartSymbol ($selectedChartTf) $tStr | O:${String.format(Locale.US, fmt, bar.open)} H:${String.format(Locale.US, fmt, bar.high)} L:${String.format(Locale.US, fmt, bar.low)} C:${String.format(Locale.US, fmt, bar.close)} V:${bar.vol}"
+        val chartInner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        chartCard.addView(chartView)
+
+        // Sleek Fullscreen Top HUD Bar (hidden outside fullscreen)
+        chartFsTopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            visibility = View.GONE
+        }
+        val btnFsExit = makeBtn("✕ خروج", "#DC2626") {
+            setChartFullscreen(false)
+        }.apply {
+            textSize = 11f
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(4), 0, dp(4), 0)
+            }
+        }
+        tvChartFsHud = TextView(this).apply {
+            text = "XAUUSD (M15)"
+            setTextColor(Color.parseColor(COL_ACCENT_CYAN))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(6), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btnFsWatchVis = makeBtn("👁 الصفقات", "#0F766E") {
+            toggleWatchTradesOnChart()
+        }.apply {
+            textSize = 10f
+            setPadding(dp(7), dp(4), dp(7), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+        }
+        btnFsAutoScale = makeBtn("⇕ تلقائي", COL_SURFACE) {
+            chartView.resetPriceScale()
+        }.apply {
+            textSize = 10f
+            setPadding(dp(7), dp(4), dp(7), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+        }
+        val btnFsReset = makeBtn("↺", COL_SURFACE) {
+            chartView.resetView()
+        }.apply {
+            textSize = 11f
+            setPadding(dp(7), dp(4), dp(7), dp(4))
+        }
+        chartFsTopBar.addView(btnFsExit)
+        chartFsTopBar.addView(tvChartFsHud)
+        chartFsTopBar.addView(btnFsWatchVis)
+        chartFsTopBar.addView(btnFsAutoScale)
+        chartFsTopBar.addView(btnFsReset)
+        chartInner.addView(chartFsTopBar)
+
+        val chartCanvasWrap = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        chartView = CandleChartView(this) { bar, isHover ->
+            lastInspectedBar = bar
+            lastInspectedHover = isHover
+            refreshChartHudText()
+        }
+        chartView.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        chartCanvasWrap.addView(chartView)
+
+        btnChartOverlayFs = MaterialButton(this).apply {
+            text = "⛶ ملء الشاشة"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#CC0F766E"))
+            strokeColor = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+            strokeWidth = dp(1)
+            cornerRadius = dp(8)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.RIGHT
+                setMargins(dp(8), dp(8), dp(74), dp(8))
+            }
+            setOnClickListener { setChartFullscreen(true) }
+        }
+        chartCanvasWrap.addView(btnChartOverlayFs)
+
+        chartInner.addView(chartCanvasWrap)
+        chartCard.addView(chartInner)
         root.addView(chartCard)
 
-        return root
+        chartTabScroll.addView(root)
+        return chartTabScroll
     }
 
-    private fun buildWatchPanelView(): ScrollView {
-        val sc = ScrollView(this)
+    private fun buildWatchPanelView(): LinearLayout {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0F172A"))
@@ -1413,8 +1784,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(watchPlansHost)
         renderWatchPlans()
 
-        sc.addView(box)
-        return sc
+        return box
     }
 
     private fun setWatchPanelOpen(open: Boolean) {
@@ -1460,12 +1830,367 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshMt5IndicatorSpinner() {
-        if (!::spMt5Indicator.isInitialized) return
-        val labels = mt5IndicatorItems.map {
-            val tag = if (it.category == "sub") "فرعي" else "رئيسي"
-            "${it.name} [$tag]"
+        val hasGroups = mt5IndicatorItems.any { it.group.isNotBlank() }
+        stdIndicatorItems = if (hasGroups) {
+            mt5IndicatorItems.filter { it.group != "custom" }.toMutableList()
+        } else {
+            mt5IndicatorItems.toMutableList()
         }
-        setSpinnerItems(spMt5Indicator, labels)
+        customIndicatorItems = mt5IndicatorItems.filter { it.group == "custom" }.toMutableList()
+
+        if (::spMt5Indicator.isInitialized) {
+            val labels = stdIndicatorItems.map {
+                val tag = if (it.category == "sub") "فرعي" else "رئيسي"
+                "${it.name} [$tag]"
+            }
+            setSpinnerItems(spMt5Indicator, labels)
+        }
+        if (::spCustomIndicator.isInitialized) {
+            if (customIndicatorItems.isEmpty()) {
+                setSpinnerItems(spCustomIndicator, listOf("لا توجد مؤشرات مخصصة (اضغط جلب)"))
+                if (::tvCustomIndCount.isInitialized) tvCustomIndCount.text = "🧩 مؤشراتي:"
+            } else {
+                setSpinnerItems(spCustomIndicator, customIndicatorItems.map { it.name })
+                if (::tvCustomIndCount.isInitialized) tvCustomIndCount.text = "🧩 مؤشراتي (${customIndicatorItems.size}):"
+            }
+        }
+    }
+
+    private fun updateMirrorButtonsUi() {
+        if (::btnMirrorToggle.isInitialized) {
+            btnMirrorToggle.text = if (mirrorOn) "🪞 مرآة MT5: تعمل" else "🪞 مرآة MT5: متوقفة"
+            btnMirrorToggle.setBackgroundColor(Color.parseColor(if (mirrorOn) "#047857" else "#475569"))
+        }
+        if (::btnMirrorShow.isInitialized) {
+            btnMirrorShow.text = if (mirrorShow) "👁 المرآة: ظاهرة" else "🚫 المرآة: مخفية"
+            btnMirrorShow.setBackgroundColor(Color.parseColor(if (mirrorShow) "#0F766E" else "#475569"))
+        }
+        if (::tvMirrorState.isInitialized) {
+            if (mirrorOn && mirrorStateTxt.isNotBlank()) {
+                tvMirrorState.visibility = View.VISIBLE
+                tvMirrorState.text = mirrorStateTxt
+            } else {
+                tvMirrorState.visibility = View.GONE
+            }
+        }
+        if (::tvIndHint.isInitialized) {
+            if (indHintTxt.isNotBlank()) {
+                tvIndHint.visibility = View.VISIBLE
+                tvIndHint.text = indHintTxt
+            } else {
+                tvIndHint.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun openMirrorSettingsDialog() {
+        val sc = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor(COL_HEADER))
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+        }
+        val topBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val bAllShow = makeBtn("👁 إظهار الكل", "#0F766E") {
+            mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+            mirrorObjShow = true
+            mirrorCatalog.forEach { g ->
+                g.vis = true
+                g.bufs.forEach { it.vis = true }
+            }
+            renderMirrorDialogContent()
+            sendAction("mirror_set_all", JSONObject().put("visible", true), pullContentAfter = "chart", completionLabel = "إظهار كل عناصر المرآة")
+        }
+        val bAllHide = makeBtn("🚫 إخفاء الكل", "#475569") {
+            mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+            mirrorObjShow = false
+            mirrorCatalog.forEach { g ->
+                g.vis = false
+                g.bufs.forEach { it.vis = false }
+            }
+            renderMirrorDialogContent()
+            sendAction("mirror_set_all", JSONObject().put("visible", false), pullContentAfter = "chart", completionLabel = "إخفاء كل عناصر المرآة")
+        }
+        val bReset = makeBtn("♻ ضبط", "#334155") {
+            mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+            mirrorObjShow = true
+            MIRROR_OBJ_TYPES.forEach { (k, _) -> mirrorObjTypes[k] = true }
+            sendAction("mirror_reset", pullContentAfter = "lists", completionLabel = "إعادة ضبط إعدادات المرآة")
+        }
+        listOf(bAllShow, bAllHide, bReset).forEach { b ->
+            b.textSize = 11f
+            b.setPadding(dp(6), dp(5), dp(6), dp(5))
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(2), 0, dp(2), dp(8))
+            }
+            topBtns.addView(b)
+        }
+        wrap.addView(topBtns)
+
+        val host = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        mirrorDialogHost = host
+        wrap.addView(host)
+        sc.addView(wrap)
+        renderMirrorDialogContent()
+
+        AlertDialog.Builder(this)
+            .setTitle("⚙ إعدادات مرآة شارت MT5")
+            .setView(sc)
+            .setNegativeButton("إغلاق", null)
+            .create().apply {
+                setOnDismissListener { mirrorDialogHost = null }
+                show()
+            }
+    }
+
+    private fun showMirrorColorPickerDialog(buf: MirrorBufCfg) {
+        val grid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(COL_HEADER))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val rows = MIRROR_COLOR_PALETTE.chunked(4)
+        var dlg: AlertDialog? = null
+        rows.forEach { rowColors ->
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowColors.forEach { hex ->
+                val sw = MaterialButton(this).apply {
+                    text = if (buf.colorHex.equals(hex, ignoreCase = true)) "✓" else ""
+                    setTextColor(if (hex.equals("#FFFFFF", true) || hex.equals("#EAB308", true)) Color.BLACK else Color.WHITE)
+                    setBackgroundColor(Color.parseColor(hex))
+                    cornerRadius = dp(8)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                        setMargins(dp(4), dp(4), dp(4), dp(4))
+                    }
+                    setOnClickListener {
+                        mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                        buf.colorHex = hex
+                        renderMirrorDialogContent()
+                        sendAction(
+                            "mirror_cfg_set",
+                            JSONObject().put("key", buf.key).put("field", "color").put("value", hex),
+                            quiet = true,
+                            pullContentAfter = "chart"
+                        )
+                        dlg?.dismiss()
+                    }
+                }
+                r.addView(sw)
+            }
+            grid.addView(r)
+        }
+        dlg = AlertDialog.Builder(this)
+            .setTitle("🎨 اختر لون الخط #${buf.bi}")
+            .setView(grid)
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun renderMirrorDialogContent() {
+        val host = mirrorDialogHost ?: return
+        host.removeAllViews()
+        if (!mirrorOn) {
+            host.addView(TextView(this).apply {
+                text = "⚠ المرآة متوقفة حالياً — فعّل «🪞 مرآة MT5» لبدء القراءة من شارت المنصة."
+                setTextColor(Color.parseColor("#FBBF24"))
+                textSize = 12f
+                setPadding(dp(4), dp(6), dp(4), dp(8))
+            })
+        }
+        host.addView(TextView(this).apply {
+            text = "📊 مؤشرات شارت MT5"
+            setTextColor(Color.parseColor(COL_ACCENT_CYAN))
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(4), 0, dp(4))
+        })
+        if (mirrorCatalog.isEmpty()) {
+            host.addView(TextView(this).apply {
+                text = "لا توجد مؤشرات مقروءة بعد (أضف مؤشراً على شارت MT5 وانتظر ثوانٍ)."
+                setTextColor(Color.parseColor(COL_TEXT_SECONDARY))
+                textSize = 11f
+                setPadding(dp(4), dp(4), dp(4), dp(8))
+            })
+        } else {
+            mirrorCatalog.forEach { g ->
+                val gCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.parseColor(COL_CARD))
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        setMargins(0, 0, 0, dp(6))
+                    }
+                }
+                val winLbl = if (g.win == 0) "الشارت الرئيسي" else "نافذة فرعية ${g.win}"
+                val cbGroup = CheckBox(this).apply {
+                    text = "${g.name} ($winLbl)"
+                    isChecked = g.vis
+                    setTextColor(Color.parseColor(COL_TEXT_PRIMARY))
+                    buttonTintList = ColorStateList.valueOf(Color.parseColor(COL_ACCENT_CYAN))
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setOnCheckedChangeListener { _, checked ->
+                        mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                        g.vis = checked
+                        sendAction(
+                            "mirror_cfg_set",
+                            JSONObject().put("key", g.key).put("field", "visible").put("value", checked),
+                            quiet = true,
+                            pullContentAfter = "chart"
+                        )
+                    }
+                }
+                gCard.addView(cbGroup)
+                g.bufs.forEach { b ->
+                    val bRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(12), dp(2), dp(2), dp(2))
+                    }
+                    val cbBuf = CheckBox(this).apply {
+                        text = "#${b.bi}"
+                        isChecked = b.vis
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        buttonTintList = ColorStateList.valueOf(Color.parseColor(COL_ACCENT_CYAN))
+                        textSize = 11f
+                        setOnCheckedChangeListener { _, checked ->
+                            mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                            b.vis = checked
+                            sendAction(
+                                "mirror_cfg_set",
+                                JSONObject().put("key", b.key).put("field", "visible").put("value", checked),
+                                quiet = true,
+                                pullContentAfter = "chart"
+                            )
+                        }
+                    }
+                    val btnCol = MaterialButton(this).apply {
+                        text = "لون"
+                        textSize = 10f
+                        isAllCaps = false
+                        setTextColor(if (b.colorHex.equals("#FFFFFF", true) || b.colorHex.equals("#EAB308", true)) Color.BLACK else Color.WHITE)
+                        setBackgroundColor(try { Color.parseColor(b.colorHex) } catch (_: Throwable) { Color.parseColor("#F59E0B") })
+                        cornerRadius = dp(6)
+                        minWidth = 0
+                        minimumWidth = 0
+                        minHeight = 0
+                        minimumHeight = 0
+                        setPadding(dp(8), dp(2), dp(8), dp(2))
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            setMargins(dp(4), 0, dp(4), 0)
+                        }
+                        setOnClickListener { showMirrorColorPickerDialog(b) }
+                    }
+                    val tvW = TextView(this).apply {
+                        text = String.format(Locale.US, "%.1f", b.width)
+                        setTextColor(Color.parseColor("#E2E8F0"))
+                        typeface = Typeface.MONOSPACE
+                        textSize = 11f
+                        setPadding(dp(4), 0, dp(4), 0)
+                    }
+                    val btnWMinus = makeBtn("-", COL_SURFACE) {
+                        val nw = max(0.5f, ((b.width - 0.5f) * 10f).roundToInt() / 10f)
+                        mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                        b.width = nw
+                        tvW.text = String.format(Locale.US, "%.1f", nw)
+                        sendAction("mirror_cfg_set", JSONObject().put("key", b.key).put("field", "width").put("value", nw.toDouble()), quiet = true, pullContentAfter = "chart")
+                    }.apply {
+                        textSize = 11f
+                        minWidth = 0
+                        minimumWidth = 0
+                        minHeight = 0
+                        minimumHeight = 0
+                        setPadding(dp(8), dp(2), dp(8), dp(2))
+                    }
+                    val btnWPlus = makeBtn("+", COL_SURFACE) {
+                        val nw = min(6.0f, ((b.width + 0.5f) * 10f).roundToInt() / 10f)
+                        mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                        b.width = nw
+                        tvW.text = String.format(Locale.US, "%.1f", nw)
+                        sendAction("mirror_cfg_set", JSONObject().put("key", b.key).put("field", "width").put("value", nw.toDouble()), quiet = true, pullContentAfter = "chart")
+                    }.apply {
+                        textSize = 11f
+                        minWidth = 0
+                        minimumWidth = 0
+                        minHeight = 0
+                        minimumHeight = 0
+                        setPadding(dp(8), dp(2), dp(8), dp(2))
+                    }
+                    val btnStyle = makeBtn(b.style, "#1E293B") {
+                        val nextIdx = (MIRROR_STYLE_OPTIONS.indexOf(b.style) + 1) % MIRROR_STYLE_OPTIONS.size
+                        val ns = MIRROR_STYLE_OPTIONS[nextIdx]
+                        mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                        b.style = ns
+                        renderMirrorDialogContent()
+                        sendAction("mirror_cfg_set", JSONObject().put("key", b.key).put("field", "style").put("value", ns), quiet = true, pullContentAfter = "chart")
+                    }.apply {
+                        textSize = 10f
+                        minWidth = 0
+                        minimumWidth = 0
+                        minHeight = 0
+                        minimumHeight = 0
+                        setPadding(dp(7), dp(2), dp(7), dp(2))
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            setMargins(dp(4), 0, 0, 0)
+                        }
+                    }
+                    bRow.addView(cbBuf)
+                    bRow.addView(btnCol)
+                    bRow.addView(btnWMinus)
+                    bRow.addView(tvW)
+                    bRow.addView(btnWPlus)
+                    bRow.addView(btnStyle)
+                    gCard.addView(bRow)
+                }
+                host.addView(gCard)
+            }
+        }
+
+        host.addView(TextView(this).apply {
+            text = "🧱 كائنات شارت MT5 (خطوط / مناطق / نصوص)"
+            setTextColor(Color.parseColor(COL_ACCENT_CYAN))
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(8), 0, dp(4))
+        })
+        val oCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(COL_CARD))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        val cbObjAll = CheckBox(this).apply {
+            text = "إظهار كائنات MT5 على الرسم"
+            isChecked = mirrorObjShow
+            setTextColor(Color.parseColor(COL_TEXT_PRIMARY))
+            buttonTintList = ColorStateList.valueOf(Color.parseColor(COL_ACCENT_CYAN))
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setOnCheckedChangeListener { _, checked ->
+                mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                mirrorObjShow = checked
+                sendAction("mirror_set_obj_show", JSONObject().put("visible", checked), quiet = true, pullContentAfter = "chart")
+            }
+        }
+        oCard.addView(cbObjAll)
+        MIRROR_OBJ_TYPES.forEach { (tag, lbl) ->
+            val cbType = CheckBox(this).apply {
+                text = lbl
+                isChecked = mirrorObjTypes[tag] ?: true
+                setTextColor(Color.parseColor("#CBD5E1"))
+                buttonTintList = ColorStateList.valueOf(Color.parseColor(COL_ACCENT_CYAN))
+                textSize = 11f
+                setPadding(dp(16), 0, 0, 0)
+                setOnCheckedChangeListener { _, checked ->
+                    mirrorSyncLockUntilMs = System.currentTimeMillis() + 6000L
+                    mirrorObjTypes[tag] = checked
+                    sendAction("mirror_set_obj_type", JSONObject().put("tag", tag).put("visible", checked), quiet = true, pullContentAfter = "chart")
+                }
+            }
+            oCard.addView(cbType)
+        }
+        host.addView(oCard)
     }
 
     private fun renderIndicatorChips() {
@@ -1596,6 +2321,223 @@ class MainActivity : AppCompatActivity() {
     private fun removeActiveIndicator(id: String) {
         activeIndicators.removeAll { it.id == id }
         pushActiveIndicatorsToBridge()
+    }
+
+    private fun tfSeconds(tfName: String): Long = when (tfName) {
+        "M1" -> 60L
+        "M5" -> 300L
+        "M15" -> 900L
+        "M30" -> 1800L
+        "H1" -> 3600L
+        "H4" -> 14400L
+        "D1" -> 86400L
+        else -> 900L
+    }
+
+    private fun formatCandleCountdown(): String {
+        val tfSec = tfSeconds(selectedChartTf)
+        val nowSec = System.currentTimeMillis() / 1000L
+        val rem: Long = if (chartCloseTs > 0L) {
+            val r = chartCloseTs - nowSec
+            if (r < -(tfSec * 3L)) return "مغلق"
+            max(0L, r)
+        } else {
+            if (tfSec > 3600L || chartBars.isEmpty()) return ""
+            tfSec - (nowSec % tfSec)
+        }
+        val h = rem / 3600L
+        val m = (rem % 3600L) / 60L
+        val s = rem % 60L
+        return if (h > 0) String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+        else String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    private fun refreshChartHudText() {
+        if (!::tvChartHud.isInitialized || chartBars.isEmpty()) return
+        val bar = lastInspectedBar ?: chartBars.last()
+        val d = chartDigits.coerceIn(0, 6)
+        val fmt = "%.${d}f"
+        val cd = formatCandleCountdown()
+        val cdPart = if (cd.isNotEmpty()) " | ⏱ $cd" else ""
+        if (lastInspectedHover) {
+            val tStr = formatUnixTime(bar.timeSec, selectedChartTf)
+            tvChartHud.text = "📍 $chartSymbol ($selectedChartTf) $tStr | O:${String.format(Locale.US, fmt, bar.open)} H:${String.format(Locale.US, fmt, bar.high)} L:${String.format(Locale.US, fmt, bar.low)} C:${String.format(Locale.US, fmt, bar.close)} V:${bar.vol}$cdPart"
+        } else {
+            val last = chartBars.last()
+            tvChartHud.text = "$chartSymbol ($selectedChartTf) | O:${String.format(Locale.US, fmt, last.open)} H:${String.format(Locale.US, fmt, last.high)} L:${String.format(Locale.US, fmt, last.low)} C:${String.format(Locale.US, fmt, last.close)} | Bid:${String.format(Locale.US, fmt, chartBid)}$cdPart"
+        }
+        if (::tvChartFsHud.isInitialized) {
+            val last = chartBars.last()
+            tvChartFsHud.text = "$chartSymbol ($selectedChartTf)  Bid:${String.format(Locale.US, fmt, chartBid)}  C:${String.format(Locale.US, fmt, last.close)}$cdPart"
+        }
+    }
+
+    private fun updateWatchChartVisButtons() {
+        if (::btnWatchChartVis.isInitialized) {
+            btnWatchChartVis.text = if (showWatchOnChart) "👁 صفقات المراقب" else "🚫 إخفاء الصفقات"
+            btnWatchChartVis.setBackgroundColor(Color.parseColor(if (showWatchOnChart) "#0F766E" else COL_SURFACE))
+        }
+        if (::btnFsWatchVis.isInitialized) {
+            btnFsWatchVis.text = if (showWatchOnChart) "👁 الصفقات" else "🚫 الصفقات"
+            btnFsWatchVis.setBackgroundColor(Color.parseColor(if (showWatchOnChart) "#0F766E" else COL_SURFACE))
+        }
+    }
+
+    private fun toggleWatchTradesOnChart() {
+        showWatchOnChart = !showWatchOnChart
+        watchChartVisLockUntilMs = System.currentTimeMillis() + 5000L
+        if (::chartView.isInitialized) chartView.setShowWatchTrades(showWatchOnChart)
+        updateWatchChartVisButtons()
+        sendAction(
+            "watch_set_chart_vis",
+            JSONObject().put("show", showWatchOnChart),
+            quiet = true,
+            pullContentAfter = "watch"
+        )
+    }
+
+    private fun setChartFullscreen(fs: Boolean) {
+        if (chartFullscreen == fs) return
+        if (fs && watchPanelVisible) {
+            setWatchPanelOpen(false)
+        }
+        chartFullscreen = fs
+        if (::headerView.isInitialized) headerView.visibility = if (fs) View.GONE else View.VISIBLE
+        if (::headerDividerView.isInitialized) headerDividerView.visibility = if (fs) View.GONE else View.VISIBLE
+        if (::tabLayout.isInitialized) tabLayout.visibility = if (fs) View.GONE else View.VISIBLE
+        if (::chartCtrlContainer.isInitialized) chartCtrlContainer.visibility = if (fs) View.GONE else View.VISIBLE
+        if (::tvChartTimer.isInitialized) tvChartTimer.visibility = if (fs) View.GONE else View.VISIBLE
+        if (::tvChartHud.isInitialized) tvChartHud.visibility = if (fs) View.GONE else View.VISIBLE
+        if (::chartFsTopBar.isInitialized) chartFsTopBar.visibility = if (fs) View.VISIBLE else View.GONE
+        if (::btnChartOverlayFs.isInitialized) btnChartOverlayFs.visibility = if (fs) View.GONE else View.VISIBLE
+
+        if (::chartTabRoot.isInitialized) {
+            if (fs) {
+                chartTabRoot.setPadding(0, 0, 0, 0)
+                chartTabRoot.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            } else {
+                chartTabRoot.setPadding(dp(10), dp(10), dp(10), dp(10))
+                chartTabRoot.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+        }
+        if (::chartCard.isInitialized) {
+            chartCard.radius = if (fs) 0f else dp(12).toFloat()
+            chartCard.strokeWidth = if (fs) 0 else dp(1)
+            chartCard.layoutParams = if (fs) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                    setMargins(0, 0, 0, 0)
+                }
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(380)).apply {
+                    setMargins(0, dp(6), 0, 0)
+                }
+            }
+        }
+        if (fs && ::chartTabScroll.isInitialized) {
+            chartTabScroll.post { chartTabScroll.scrollTo(0, 0) }
+        }
+        try {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (fs) {
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        } catch (_: Throwable) {
+        }
+        refreshChartHudText()
+    }
+
+    private fun handlePickedIndicatorUri(uri: Uri) {
+        val code = normCode(pairCode)
+        if (code.length < 12) {
+            notifyActionCompleted(false, "رمز الربط غير مكتمل", "تحقق من تبويب السجل والربط")
+            return
+        }
+        var displayName = ""
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) displayName = c.getString(idx) ?: ""
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        if (displayName.isBlank()) {
+            displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "CustomIndicator.mq5"
+        }
+        val lower = displayName.lowercase(Locale.US)
+        if (!lower.endsWith(".mq5") && !lower.endsWith(".ex5")) {
+            notifyActionCompleted(false, "صيغة غير مدعومة", "اختر ملف مؤشر MT5 بصيغة .mq5 أو .ex5")
+            return
+        }
+        val bytes = try {
+            contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } catch (_: Throwable) {
+            null
+        }
+        if (bytes == null || bytes.isEmpty()) {
+            notifyActionCompleted(false, "تعذر قراءة الملف المحدد")
+            return
+        }
+        if (bytes.size > 2 * 1024 * 1024) {
+            notifyActionCompleted(false, "حجم ملف المؤشر كبير جداً (الحد 2MB)")
+            return
+        }
+
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        notifyActionCompleted(true, "جاري إرسال المؤشر إلى الكمبيوتر...", "$displayName (${bytes.size / 1024} KB)")
+
+        netExec.execute {
+            try {
+                val res: JSONObject = if (b64.length <= 22000 || activeChannel == "local") {
+                    executeRemoteAction(
+                        code,
+                        "upload_indicator",
+                        JSONObject().put("filename", displayName).put("data_b64", b64)
+                    )
+                } else {
+                    val chunkSize = 20000
+                    val totalChunks = (b64.length + chunkSize - 1) / chunkSize
+                    val uploadId = "ind_${System.currentTimeMillis()}"
+                    var lastRes = JSONObject().put("ok", true)
+                    for (ci in 0 until totalChunks) {
+                        val sIdx = ci * chunkSize
+                        val eIdx = min(b64.length, sIdx + chunkSize)
+                        val chunkStr = b64.substring(sIdx, eIdx)
+                        val cp = JSONObject()
+                            .put("upload_id", uploadId)
+                            .put("chunk_idx", ci)
+                            .put("total_chunks", totalChunks)
+                            .put("filename", displayName)
+                            .put("data_b64", chunkStr)
+                        lastRes = executeRemoteAction(code, "upload_indicator_chunk", cp)
+                        if (!lastRes.optBoolean("ok", false)) break
+                    }
+                    lastRes
+                }
+
+                if (!res.optBoolean("ok", false)) {
+                    notifyActionCompleted(
+                        false,
+                        "تعذر إضافة ملف المؤشر",
+                        res.optString("error", "تحقق من اتصال الكمبيوتر وMT5")
+                    )
+                    return@execute
+                }
+                Thread.sleep(900)
+                pullContentBlocking("lists", saveToDownloads = false)
+                mainHandler.post {
+                    if (!chartStreaming) startChartStreaming()
+                }
+                pullContentBlocking("chart", saveToDownloads = false)
+                notifyActionCompleted(true, "تمت إضافة وتشغيل المؤشر على المنصة والشارت", displayName)
+            } catch (e: Throwable) {
+                notifyActionCompleted(false, "خطأ في رفع المؤشر", e.message ?: e.javaClass.simpleName)
+            }
+        }
     }
 
     private fun startChartStreaming() {
@@ -3121,12 +4063,18 @@ class MainActivity : AppCompatActivity() {
                             brief = o.optString("brief", ""),
                             unsupported = jsonToList(o.optJSONArray("unsupported") ?: JSONArray()),
                             notes = jsonToList(o.optJSONArray("notes") ?: JSONArray()),
-                            levels = lvls
+                            levels = lvls,
+                            hiddenOnChart = o.optBoolean("hidden_on_chart", false)
                         )
                     )
                 }
             }
             watchPlans = list
+            if (js.has("watch_show") && System.currentTimeMillis() > watchChartVisLockUntilMs) {
+                showWatchOnChart = js.optBoolean("watch_show", showWatchOnChart)
+                updateWatchChartVisButtons()
+                if (::chartView.isInitialized) chartView.setShowWatchTrades(showWatchOnChart)
+            }
             if (::chartView.isInitialized) {
                 chartView.setWatchPlans(watchPlans)
             }
@@ -3224,7 +4172,7 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
             hdr.addView(TextView(this).apply {
-                text = p.stateAr + if (p.active) "" else " ⏸"
+                text = p.stateAr + (if (p.active) "" else " ⏸") + (if (p.hiddenOnChart) " 🙈" else "")
                 setTextColor(Color.parseColor(borderCol))
                 textSize = 11f
                 setTypeface(typeface, Typeface.BOLD)
@@ -3260,8 +4208,16 @@ class MainActivity : AppCompatActivity() {
             }
 
             val actRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val bCond = makeBtn("🧠 شرط إضافي", "#6D28D9") {
+            val bCond = makeBtn("🧠 شرط", "#6D28D9") {
                 showAddConditionDialog(p)
+            }
+            val bVis = makeBtn(if (p.hiddenOnChart) "👁 إظهار" else "🙈 إخفاء", if (p.hiddenOnChart) "#0F766E" else "#475569") {
+                sendAction(
+                    "watch_toggle_plan_vis",
+                    JSONObject().put("pid", p.id),
+                    pullContentAfter = "watch",
+                    completionLabel = if (p.hiddenOnChart) "إظهار الصفقة على الشارت (${p.symbol})" else "إخفاء الصفقة من الشارت (${p.symbol})"
+                )
             }
             val bToggle = makeBtn(if (p.active) "⏸ إيقاف" else "▶ تفعيل", "#334155") {
                 sendAction("watch_toggle_plan", JSONObject().put("pid", p.id), pullContentAfter = "watch", completionLabel = "تبديل حالة الصفقة (${p.symbol})")
@@ -3269,9 +4225,9 @@ class MainActivity : AppCompatActivity() {
             val bDel = makeBtn("🗑 حذف", "#7F1D1D") {
                 sendAction("watch_delete", JSONObject().put("pid", p.id), pullContentAfter = "watch", completionLabel = "حذف الصفقة (${p.symbol})")
             }
-            listOf(bCond, bToggle, bDel).forEach { b ->
-                b.textSize = 11f
-                b.setPadding(dp(6), dp(5), dp(6), dp(5))
+            listOf(bCond, bVis, bToggle, bDel).forEach { b ->
+                b.textSize = 10f
+                b.setPadding(dp(4), dp(5), dp(4), dp(5))
                 b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     setMargins(dp(2), dp(4), dp(2), 0)
                 }
@@ -3377,6 +4333,9 @@ class MainActivity : AppCompatActivity() {
             if (indArr != null) {
                 for (i in 0 until indArr.length()) {
                     val obj = indArr.optJSONObject(i) ?: continue
+                    val baseColor = obj.optString("color", "#F59E0B")
+                    val baseStyle = obj.optString("style", "line")
+                    val baseWidth = obj.optDouble("width", 1.6).toFloat().coerceIn(0.5f, 6f)
                     val extras = mutableListOf<IndicatorLineSeries>()
                     val exArr = obj.optJSONArray("extraLines")
                     if (exArr != null) {
@@ -3384,8 +4343,10 @@ class MainActivity : AppCompatActivity() {
                             val exObj = exArr.optJSONObject(j) ?: continue
                             extras.add(
                                 IndicatorLineSeries(
-                                    colorHex = exObj.optString("color", obj.optString("color", "#F59E0B")),
-                                    values = parseNullableDoubleList(exObj.optJSONArray("values"))
+                                    colorHex = exObj.optString("color", baseColor),
+                                    values = parseNullableDoubleList(exObj.optJSONArray("values")),
+                                    style = exObj.optString("style", baseStyle),
+                                    width = exObj.optDouble("width", baseWidth.toDouble()).toFloat().coerceIn(0.5f, 6f)
                                 )
                             )
                         }
@@ -3404,8 +4365,9 @@ class MainActivity : AppCompatActivity() {
                             name = obj.optString("name", obj.optString("id", "")),
                             category = obj.optString("category", "overlay"),
                             visible = obj.optBoolean("visible", true),
-                            colorHex = obj.optString("color", "#F59E0B"),
-                            style = obj.optString("style", "line"),
+                            colorHex = baseColor,
+                            style = baseStyle,
+                            width = baseWidth,
                             values = parseNullableDoubleList(obj.optJSONArray("values")),
                             extraLines = extras,
                             histogram = parseNullableDoubleList(obj.optJSONArray("histogram")),
@@ -3417,20 +4379,50 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            val mirList = mutableListOf<MirrorObjItem>()
+            val mirArr = js.optJSONArray("mirror_objs")
+            if (mirArr != null) {
+                for (i in 0 until mirArr.length()) {
+                    val mo = mirArr.optJSONObject(i) ?: continue
+                    val col = mo.optString("color", "")
+                    if (col.isBlank()) continue
+                    mirList.add(
+                        MirrorObjItem(
+                            tag = mo.optString("tag", ""),
+                            name = mo.optString("name", ""),
+                            t1 = mo.optLong("t1", 0L),
+                            p1 = mo.optDouble("p1", 0.0),
+                            t2 = mo.optLong("t2", 0L),
+                            p2 = mo.optDouble("p2", 0.0),
+                            colorHex = col,
+                            width = mo.optInt("width", 1).coerceIn(1, 6),
+                            style = mo.optInt("style", 0),
+                            ray = mo.optBoolean("ray", false),
+                            fill = mo.optBoolean("fill", false),
+                            text = mo.optString("text", "")
+                        )
+                    )
+                }
+            }
+
             chartSymbol = sym
             if (TF_NAMES.contains(tf)) selectedChartTf = tf
             chartDigits = digits
             chartBid = bid
             chartAsk = ask
             chartUpdatedAt = updated
+            chartCloseTs = js.optLong("candle_close_ts", 0L)
             chartBars = list
             chartIndicators = indList
+            mirrorObjects = mirList
+            lastInspectedBar = list.last()
+            lastInspectedHover = false
             updateChartControlsUi()
             chartView.setChartData(sym, tf, digits, bid, ask, list, indList)
+            chartView.setMirrorObjects(mirList)
             chartView.setVisibilityOverrides(activeIndicators.associate { it.id to it.visible })
-            val fmt = "%.${digits}f"
-            val last = list.last()
-            tvChartHud.text = "$sym ($tf) | O:${String.format(Locale.US, fmt, last.open)} H:${String.format(Locale.US, fmt, last.high)} L:${String.format(Locale.US, fmt, last.low)} C:${String.format(Locale.US, fmt, last.close)} | Bid:${String.format(Locale.US, fmt, bid)} ($updated)"
+            chartView.setShowWatchTrades(showWatchOnChart)
+            refreshChartHudText()
         } catch (_: Throwable) {
         }
     }
@@ -3495,7 +4487,8 @@ class MainActivity : AppCompatActivity() {
                                 name = name,
                                 mt5Path = obj.optString("mt5_path", ""),
                                 category = obj.optString("category", "overlay"),
-                                source = obj.optString("source", "builtin")
+                                source = obj.optString("source", "builtin"),
+                                group = obj.optString("group", "")
                             )
                         )
                     }
@@ -3531,6 +4524,61 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            if (js.has("ind_hint")) {
+                indHintTxt = js.optString("ind_hint", "")
+            }
+            js.optJSONObject("mirror")?.let { mirObj ->
+                if (System.currentTimeMillis() > mirrorSyncLockUntilMs) {
+                    mirrorOn = mirObj.optBoolean("on", false)
+                    mirrorShow = mirObj.optBoolean("show", true)
+                    mirrorObjShow = mirObj.optBoolean("obj_show", true)
+                    mirObj.optJSONObject("obj_types")?.let { otObj ->
+                        MIRROR_OBJ_TYPES.forEach { (tag, _) ->
+                            if (otObj.has(tag)) mirrorObjTypes[tag] = otObj.optBoolean(tag, true)
+                        }
+                    }
+                    mirObj.optJSONArray("catalog")?.let { catArr ->
+                        val parsedCat = mutableListOf<MirrorGroupCfg>()
+                        for (i in 0 until catArr.length()) {
+                            val gObj = catArr.optJSONObject(i) ?: continue
+                            val gKey = gObj.optString("key", "")
+                            if (gKey.isBlank()) continue
+                            val bufsList = mutableListOf<MirrorBufCfg>()
+                            val bArr = gObj.optJSONArray("bufs")
+                            if (bArr != null) {
+                                for (j in 0 until bArr.length()) {
+                                    val bo = bArr.optJSONObject(j) ?: continue
+                                    val bKey = bo.optString("key", "")
+                                    if (bKey.isBlank()) continue
+                                    bufsList.add(
+                                        MirrorBufCfg(
+                                            key = bKey,
+                                            bi = bo.optInt("bi", j),
+                                            vis = bo.optBoolean("vis", true),
+                                            colorHex = bo.optString("color", "#F59E0B"),
+                                            width = bo.optDouble("width", 1.6).toFloat().coerceIn(0.5f, 6f),
+                                            style = bo.optString("style", "line")
+                                        )
+                                    )
+                                }
+                            }
+                            parsedCat.add(
+                                MirrorGroupCfg(
+                                    key = gKey,
+                                    win = gObj.optInt("win", 0),
+                                    name = gObj.optString("name", gKey),
+                                    vis = gObj.optBoolean("vis", true),
+                                    bufs = bufsList
+                                )
+                            )
+                        }
+                        mirrorCatalog = parsedCat
+                    }
+                }
+                mirrorStateTxt = mirObj.optString("state_txt", "")
+            }
+            updateMirrorButtonsUi()
+            renderMirrorDialogContent()
             if (js.has("alerts") && !js.isNull("alerts")) {
                 js.optJSONArray("alerts")?.let { arr -> applyAlertsJson(arr.toString()) }
             }
@@ -3635,7 +4683,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================================
-    // Interactive Candlestick Canvas View (Pan + Pinch Zoom + Crosshair)
+    // Interactive Candlestick Canvas View (PC-Smooth Pan, Y-Pan, Axis Y-Scale, Pinch Zoom, Crosshair, Countdown)
     // ==========================================================
     inner class CandleChartView(
         context: Context,
@@ -3644,6 +4692,7 @@ class MainActivity : AppCompatActivity() {
 
         private var bars: List<CandleBar> = emptyList()
         private var indicators: List<ChartIndicatorData> = emptyList()
+        private var mirrorObjs: List<MirrorObjItem> = emptyList()
         private var watchPlans: List<WatchPlanItem> = emptyList()
         private var visibilityOverrides: Map<String, Boolean> = emptyMap()
         private var sym: String = "XAUUSD"
@@ -3651,20 +4700,140 @@ class MainActivity : AppCompatActivity() {
         private var digits: Int = 2
         private var bid: Double = 0.0
         private var ask: Double = 0.0
+        private var showWatchTrades: Boolean = true
 
         private var candleStepPx = dp(10).toFloat()
-        private var viewOffset = 0
+        private var viewOffsetF = -6f // negative gives clean right-side breathing margin like MT5/PC
+        private var priceAuto = true
+        private var priceCenter = 0.0
+        private var priceSpan = 1.0
+        private var lastAutoPMin = 0.0
+        private var lastAutoPMax = 1.0
+        private var lastMainH = 200f
+
+        private var dragMode = 0 // 0=none, 1=plot, 2=price-axis
         private var dragStartX = 0f
         private var dragStartY = 0f
-        private var dragStartOffset = 0
-        private var isDragging = false
+        private var dragStartCenter = 0.0
+        private var dragStartSpan = 1.0
         private var crossX = -1f
         private var crossY = -1f
-        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+        private val scroller = OverScroller(context)
 
         private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                zoomBy(detector.scaleFactor)
+                if (bars.isEmpty()) return false
+                scroller.forceFinished(true)
+                val padL = dp(10).toFloat()
+                val padR = dp(68).toFloat()
+                val plotW = max(40f, width - padL - padR)
+                val oldStep = max(4f, candleStepPx)
+                val newStep = (oldStep * detector.scaleFactor).coerceIn(dp(4).toFloat(), dp(40).toFloat())
+                val fx = detector.focusX.coerceIn(padL, padL + plotW)
+                val oldRightIdx = bars.size.toFloat() - viewOffsetF
+                val barAtFocus = oldRightIdx - (padL + plotW - fx) / oldStep
+                candleStepPx = newStep
+                val newRightIdx = barAtFocus + (padL + plotW - fx) / newStep
+                viewOffsetF = clampOffset(bars.size.toFloat() - newRightIdx, plotW, newStep)
+                invalidate()
+                return true
+            }
+        })
+
+        private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean {
+                scroller.forceFinished(true)
+                dragStartX = e.x
+                dragStartY = e.y
+                val padR = dp(68).toFloat()
+                dragMode = if (e.x >= width - padR) 2 else 1
+                if (priceAuto && lastAutoPMax > lastAutoPMin) {
+                    priceCenter = (lastAutoPMax + lastAutoPMin) * 0.5
+                    priceSpan = max(1e-9, lastAutoPMax - lastAutoPMin)
+                }
+                dragStartCenter = priceCenter
+                dragStartSpan = priceSpan
+                return true
+            }
+
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
+                if (bars.isEmpty() || scaleDetector.isInProgress || e2.pointerCount > 1) return false
+                val padL = dp(10).toFloat()
+                val padR = dp(68).toFloat()
+                val plotW = max(40f, width - padL - padR)
+                val step = max(4f, candleStepPx)
+
+                if (dragMode == 2) {
+                    // Right price-axis drag: stretch / compress vertical price scale
+                    if (priceAuto) {
+                        priceAuto = false
+                        updateAutoScaleButtonUi(false)
+                    }
+                    val dyTotal = e2.y - dragStartY
+                    val factor = exp((dyTotal / max(120f, lastMainH * 0.45f)).toDouble()).coerceIn(0.15, 8.0)
+                    val minSpan = max(abs(dragStartCenter) * 0.0002, 0.0005)
+                    priceSpan = max(minSpan, dragStartSpan * factor)
+                    invalidate()
+                    return true
+                }
+
+                // Smooth pixel-granular horizontal pan
+                viewOffsetF = clampOffset(viewOffsetF + (-distanceX / step), plotW, step)
+
+                // Smooth vertical pan (locks softly on quick horizontal swipes until intentional vertical pull)
+                val dyTotal = e2.y - dragStartY
+                val dxTotal = e2.x - dragStartX
+                if (!priceAuto || (abs(dyTotal) > dp(14) && abs(dyTotal) > abs(dxTotal) * 0.45f)) {
+                    if (priceAuto) {
+                        priceAuto = false
+                        updateAutoScaleButtonUi(false)
+                    }
+                    val dPrice = (-distanceY / max(60f, lastMainH)) * priceSpan
+                    priceCenter += dPrice
+                }
+                invalidate()
+                return true
+            }
+
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (bars.isEmpty() || dragMode != 1 || scaleDetector.isInProgress) return false
+                val padL = dp(10).toFloat()
+                val padR = dp(68).toFloat()
+                val plotW = max(40f, width - padL - padR)
+                val step = max(4f, candleStepPx)
+                val (minOff, maxOff) = offsetBounds(plotW, step)
+                scroller.fling(
+                    (viewOffsetF * step).roundToInt(),
+                    0,
+                    velocityX.toInt(),
+                    0,
+                    (minOff * step).roundToInt(),
+                    (maxOff * step).roundToInt(),
+                    0,
+                    0
+                )
+                postInvalidateOnAnimation()
+                return true
+            }
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (bars.isEmpty()) return false
+                if (crossX >= 0f && abs(e.x - crossX) < dp(18) && abs(e.y - crossY) < dp(18)) {
+                    crossX = -1f
+                    crossY = -1f
+                    onBarInspect(bars.last(), false)
+                } else {
+                    crossX = e.x
+                    crossY = e.y
+                    inspectAt(crossX)
+                }
+                invalidate()
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                resetPriceScale()
                 return true
             }
         })
@@ -3706,9 +4875,17 @@ class MainActivity : AppCompatActivity() {
         private val bidTagPaint = Paint().apply {
             color = Color.parseColor("#0284C7")
         }
+        private val cdTagPaint = Paint().apply {
+            color = Color.parseColor("#1E293B")
+        }
         private val bidTagTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = dp(10).toFloat()
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        private val cdTagTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FBBF24")
+            textSize = dp(9).toFloat()
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
         private val crossPaint = Paint().apply {
@@ -3727,6 +4904,20 @@ class MainActivity : AppCompatActivity() {
             textSize = dp(10).toFloat()
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
+        private val mirrorStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val mirrorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val mirrorTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = dp(9).toFloat()
+        }
+        private val mirrorArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = dp(10).toFloat()
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
         private val watchZonePaint = Paint().apply {
             color = Color.parseColor("#337C3AED")
             style = Paint.Style.FILL
@@ -3735,6 +4926,28 @@ class MainActivity : AppCompatActivity() {
             style = Paint.Style.STROKE
             strokeWidth = 2f
             pathEffect = DashPathEffect(floatArrayOf(12f, 6f), 0f)
+        }
+
+        private fun offsetBounds(plotW: Float, step: Float): Pair<Float, Float> {
+            val visBars = max(6f, plotW / max(4f, step))
+            val minOff = -(visBars - 3f)
+            val maxOff = max(0f, bars.size.toFloat() - 3f)
+            return minOff to maxOff
+        }
+
+        private fun clampOffset(off: Float, plotW: Float, step: Float): Float {
+            if (bars.isEmpty()) return -6f
+            val (minOff, maxOff) = offsetBounds(plotW, step)
+            return off.coerceIn(minOff, maxOff)
+        }
+
+        private fun updateAutoScaleButtonUi(isAuto: Boolean) {
+            if (::btnAutoScale.isInitialized) {
+                btnAutoScale.setBackgroundColor(Color.parseColor(if (isAuto) COL_SURFACE else "#B45309"))
+            }
+            if (::btnFsAutoScale.isInitialized) {
+                btnFsAutoScale.setBackgroundColor(Color.parseColor(if (isAuto) COL_SURFACE else "#B45309"))
+            }
         }
 
         fun setChartData(
@@ -3746,6 +4959,7 @@ class MainActivity : AppCompatActivity() {
             list: List<CandleBar>,
             indList: List<ChartIndicatorData> = emptyList()
         ) {
+            val symOrTfChanged = (sym != s || tf != t)
             sym = s
             tf = t
             digits = d
@@ -3753,7 +4967,19 @@ class MainActivity : AppCompatActivity() {
             ask = a
             bars = list
             indicators = indList
-            viewOffset = viewOffset.coerceIn(0, max(0, bars.size - 8))
+            if (symOrTfChanged) {
+                viewOffsetF = -6f
+                priceAuto = true
+                updateAutoScaleButtonUi(true)
+            } else if (width > 0) {
+                val plotW = max(40f, width - dp(10).toFloat() - dp(68).toFloat())
+                viewOffsetF = clampOffset(viewOffsetF, plotW, candleStepPx)
+            }
+            invalidate()
+        }
+
+        fun setMirrorObjects(list: List<MirrorObjItem>) {
+            mirrorObjs = list
             invalidate()
         }
 
@@ -3767,65 +4993,54 @@ class MainActivity : AppCompatActivity() {
             invalidate()
         }
 
+        fun setShowWatchTrades(show: Boolean) {
+            showWatchTrades = show
+            invalidate()
+        }
+
+        fun resetPriceScale() {
+            priceAuto = true
+            updateAutoScaleButtonUi(true)
+            invalidate()
+        }
+
         fun zoomBy(factor: Float) {
-            candleStepPx = (candleStepPx * factor).coerceIn(dp(4).toFloat(), dp(36).toFloat())
+            candleStepPx = (candleStepPx * factor).coerceIn(dp(4).toFloat(), dp(40).toFloat())
+            if (width > 0 && bars.isNotEmpty()) {
+                val plotW = max(40f, width - dp(10).toFloat() - dp(68).toFloat())
+                viewOffsetF = clampOffset(viewOffsetF, plotW, candleStepPx)
+            }
             invalidate()
         }
 
         fun resetView() {
-            viewOffset = 0
+            scroller.forceFinished(true)
+            viewOffsetF = -6f
             candleStepPx = dp(10).toFloat()
+            priceAuto = true
+            updateAutoScaleButtonUi(true)
             crossX = -1f
             crossY = -1f
             invalidate()
         }
 
+        override fun computeScroll() {
+            if (scroller.computeScrollOffset() && bars.isNotEmpty()) {
+                val step = max(4f, candleStepPx)
+                val plotW = max(40f, width - dp(10).toFloat() - dp(68).toFloat())
+                viewOffsetF = clampOffset(scroller.currX / step, plotW, step)
+                postInvalidateOnAnimation()
+            }
+        }
+
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            scaleDetector.onTouchEvent(event)
-            if (scaleDetector.isInProgress) {
-                parent?.requestDisallowInterceptTouchEvent(true)
-                return true
+            parent?.requestDisallowInterceptTouchEvent(true)
+            val sHandled = scaleDetector.onTouchEvent(event)
+            val gHandled = gestureDetector.onTouchEvent(event)
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                dragMode = 0
             }
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    parent?.requestDisallowInterceptTouchEvent(true)
-                    dragStartX = event.x
-                    dragStartY = event.y
-                    dragStartOffset = viewOffset
-                    isDragging = false
-                    return true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.x - dragStartX
-                    val dy = event.y - dragStartY
-                    if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
-                        isDragging = true
-                    }
-                    if (isDragging && bars.isNotEmpty()) {
-                        val shift = (dx / max(4f, candleStepPx)).roundToInt()
-                        val maxOff = max(0, bars.size - 8)
-                        viewOffset = (dragStartOffset + shift).coerceIn(0, maxOff)
-                        invalidate()
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!isDragging) {
-                        if (crossX >= 0f && abs(event.x - crossX) < dp(18) && abs(event.y - crossY) < dp(18)) {
-                            crossX = -1f
-                            crossY = -1f
-                            if (bars.isNotEmpty()) onBarInspect(bars.last(), false)
-                        } else {
-                            crossX = event.x
-                            crossY = event.y
-                            inspectAt(crossX)
-                        }
-                        invalidate()
-                    }
-                    return true
-                }
-            }
-            return super.onTouchEvent(event)
+            return sHandled || gHandled || super.onTouchEvent(event)
         }
 
         private fun inspectAt(xPos: Float) {
@@ -3834,13 +5049,10 @@ class MainActivity : AppCompatActivity() {
             val padR = dp(68).toFloat()
             val plotW = max(40f, width - padL - padR)
             val step = max(4f, candleStepPx)
-            val visibleCount = max(8, (plotW / step).toInt())
-            val endIdx = max(1, bars.size - viewOffset)
-            val startIdx = max(0, endIdx - visibleCount)
-            val vis = bars.subList(startIdx, endIdx)
-            if (vis.isEmpty()) return
-            val idx = ((xPos - padL) / step).toInt().coerceIn(0, vis.size - 1)
-            onBarInspect(vis[idx], true)
+            val rightIdxF = bars.size.toFloat() - viewOffsetF
+            val idxF = rightIdxF - (padL + plotW - xPos) / step
+            val idx = idxF.toInt().coerceIn(0, bars.size - 1)
+            onBarInspect(bars[idx], true)
         }
 
         private fun parseSafeColor(hex: String, fallback: String = "#F59E0B"): Int {
@@ -3851,6 +5063,37 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        private fun barPosForTime(tSec: Long, tfSec: Long): Float {
+            val n = bars.size
+            if (n == 0) return 0f
+            val lastT = bars[n - 1].timeSec
+            if (tSec >= lastT) return (n - 1).toFloat() + (tSec - lastT).toFloat() / max(1f, tfSec.toFloat())
+            val firstT = bars[0].timeSec
+            if (tSec <= firstT) return -(firstT - tSec).toFloat() / max(1f, tfSec.toFloat())
+            var lo = 0
+            var hi = n - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val mt = bars[mid].timeSec
+                if (mt <= tSec) lo = mid + 1 else hi = mid - 1
+            }
+            val k = hi.coerceIn(0, n - 1)
+            if (k + 1 < n) {
+                val span = bars[k + 1].timeSec - bars[k].timeSec
+                val frac = if (span > 0) (tSec - bars[k].timeSec).toFloat() / span.toFloat() else 0f
+                return k.toFloat() + frac
+            }
+            return k.toFloat()
+        }
+
+        private fun mirrorDashEffect(styleCode: Int): DashPathEffect? = when (styleCode) {
+            1 -> DashPathEffect(floatArrayOf(12f, 6f), 0f)
+            2 -> DashPathEffect(floatArrayOf(4f, 6f), 0f)
+            3 -> DashPathEffect(floatArrayOf(12f, 6f, 4f, 6f), 0f)
+            4 -> DashPathEffect(floatArrayOf(12f, 6f, 4f, 6f, 4f, 6f), 0f)
+            else -> null
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val w = width.toFloat()
@@ -3858,15 +5101,16 @@ class MainActivity : AppCompatActivity() {
             canvas.drawRect(0f, 0f, w, h, bgPaint)
 
             if (bars.isEmpty()) {
-                canvas.drawText("اضغط 'عرض الرسم البياني' لنقل الشموع الحية", w / 2f, h / 2f, emptyTextPaint)
+                canvas.drawText("اضغط 'عرض الشارت' لنقل الشموع الحية", w / 2f, h / 2f, emptyTextPaint)
                 return
             }
 
             val visibleInds = indicators.filter { ind ->
-                if (visibilityOverrides.isNotEmpty()) visibilityOverrides[ind.id] == true else ind.visible
+                if (ind.id.startsWith("MIR:")) ind.visible
+                else if (visibilityOverrides.isNotEmpty()) visibilityOverrides[ind.id] == true else ind.visible
             }
             val overlayInds = visibleInds.filter { it.category != "sub" }
-            val subInds = visibleInds.filter { it.category == "sub" && it.values.any { v -> v != null } }
+            val subInds = visibleInds.filter { it.category == "sub" && (it.values.any { v -> v != null } || it.histogram.any { v -> v != null } || it.extraLines.any { el -> el.values.any { v -> v != null } }) }
 
             val padL = dp(10).toFloat()
             val padT = dp(16).toFloat()
@@ -3876,20 +5120,29 @@ class MainActivity : AppCompatActivity() {
             val totalPlotH = max(60f, h - padT - padB)
             val subGap = if (subInds.isNotEmpty()) dp(10).toFloat() else 0f
             val mainH = if (subInds.isNotEmpty()) max(50f, totalPlotH * 0.70f) else totalPlotH
+            lastMainH = mainH
             val subTop = padT + mainH + subGap
             val subH = if (subInds.isNotEmpty()) max(36f, totalPlotH - mainH - subGap) else 0f
 
             val step = max(4f, candleStepPx)
-            val visibleCount = max(8, (plotW / step).toInt())
             val total = bars.size
-            val endIdx = max(1, total - viewOffset)
-            val startIdx = max(0, endIdx - visibleCount)
+            val rightEdgeX = padL + plotW
+            val rightIdxF = total.toFloat() - viewOffsetF
+            val visBarsF = plotW / step
+            val leftIdxF = rightIdxF - visBarsF
+            val startIdx = max(0, (leftIdxF - 1f).toInt())
+            val endIdx = min(total, (rightIdxF + 1f).toInt() + 1)
+            if (startIdx >= endIdx) return
             val vis = bars.subList(startIdx, endIdx)
-            if (vis.isEmpty()) return
+
+            fun xOfBar(globalIdx: Int): Float = rightEdgeX - (rightIdxF - (globalIdx + 0.5f)) * step
+            fun xOfPos(posF: Float): Float = rightEdgeX - (rightIdxF - (posF + 0.5f)) * step
 
             var hi = vis.maxOf { it.high }
             var lo = vis.minOf { it.low }
-            if (bid > 0 && viewOffset == 0) {
+            val hiC = hi
+            val loC = lo
+            if (bid > 0 && endIdx >= total - 1) {
                 hi = max(hi, bid)
                 lo = min(lo, bid)
             }
@@ -3902,7 +5155,7 @@ class MainActivity : AppCompatActivity() {
                         val si = (startIdx + i) - (total - slen)
                         if (si in 0 until slen) {
                             val v = s[si]
-                            if (v != null && v > 0.0) {
+                            if (v != null && v > 0.0 && v in (0.5 * loC)..(1.5 * hiC)) {
                                 hi = max(hi, v)
                                 lo = min(lo, v)
                             }
@@ -3913,8 +5166,22 @@ class MainActivity : AppCompatActivity() {
 
             var rng = hi - lo
             if (rng <= 0.0) rng = max(abs(hi) * 0.001, 0.01)
-            val pMax = hi + rng * 0.08
-            val pMin = lo - rng * 0.08
+            val autoMax = hi + rng * 0.08
+            val autoMin = lo - rng * 0.08
+            lastAutoPMax = autoMax
+            lastAutoPMin = autoMin
+
+            val pMax: Double
+            val pMin: Double
+            if (priceAuto || priceSpan <= 0.0) {
+                pMax = autoMax
+                pMin = autoMin
+                priceCenter = (autoMax + autoMin) * 0.5
+                priceSpan = max(1e-9, autoMax - autoMin)
+            } else {
+                pMax = priceCenter + priceSpan * 0.5
+                pMin = priceCenter - priceSpan * 0.5
+            }
             val pRng = max(1e-9, pMax - pMin)
 
             fun yOf(p: Double): Float = (padT + ((pMax - p) / pRng) * mainH).toFloat()
@@ -3934,11 +5201,18 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawLine(padL, h - padB, w - padR, h - padB, axisPaint)
             }
 
+            // Clip main plot horizontally + vertically so candles/overlays stay cleanly inside frame during free Y-pan
+            canvas.save()
+            canvas.clipRect(padL, padT, rightEdgeX, padT + mainH)
+
             val bodyHalf = max(1.5f, step * 0.33f)
-            val labelEvery = max(1, vis.size / 5)
+            val labelStepBars = max(1, (visBarsF / 5f).roundToInt())
+            val timeLabels = ArrayList<Pair<Float, String>>()
+
             for (i in vis.indices) {
-                val cx = padL + (i + 0.5f) * step
-                if (cx > w - padR - 2f) break
+                val gIdx = startIdx + i
+                val cx = xOfBar(gIdx)
+                if (cx < padL - step || cx > rightEdgeX + step) continue
                 val bar = vis[i]
                 val paint = if (bar.close >= bar.open) bullPaint else bearPaint
                 val yHi = yOf(bar.high)
@@ -3950,38 +5224,43 @@ class MainActivity : AppCompatActivity() {
                 val botY = max(max(yOp, yCl), topY + 2f)
                 canvas.drawRect(cx - bodyHalf, topY, cx + bodyHalf, botY, paint)
 
-                if (i % labelEvery == 0) {
-                    val lbl = formatUnixTime(bar.timeSec, tf)
-                    canvas.drawText(lbl, cx - dp(14), h - dp(8), axisTextPaint)
+                if (gIdx % labelStepBars == 0 && cx in (padL + dp(10))..(rightEdgeX - dp(12))) {
+                    timeLabels.add(cx to formatUnixTime(bar.timeSec, tf))
                 }
             }
 
-            // Draw visible Overlay Indicators
+            // Draw visible Overlay Indicators (respecting per-line style & width)
+            val density = resources.displayMetrics.density
             for (ind in overlayInds) {
-                val linesToDraw = listOf(IndicatorLineSeries(ind.colorHex, ind.values)) + ind.extraLines
+                val linesToDraw = listOf(IndicatorLineSeries(ind.colorHex, ind.values, ind.style, ind.width)) + ind.extraLines
                 for (ln in linesToDraw) {
                     val slen = ln.values.size
                     if (slen == 0) continue
                     val colInt = parseSafeColor(ln.colorHex, ind.colorHex)
-                    if (ind.style == "dots") {
+                    val pxW = max(1.6f, ln.width * density * 0.72f)
+                    if (ln.style == "dots") {
                         indDotPaint.color = colInt
+                        val rad = max(dp(2).toFloat(), ln.width * density * 0.9f)
                         for (i in vis.indices) {
-                            val cx = padL + (i + 0.5f) * step
-                            if (cx > w - padR - 2f) break
-                            val si = (startIdx + i) - (total - slen)
+                            val gIdx = startIdx + i
+                            val cx = xOfBar(gIdx)
+                            if (cx < padL - step || cx > rightEdgeX + step) continue
+                            val si = gIdx - (total - slen)
                             val v = if (si in 0 until slen) ln.values[si] else null
                             if (v != null) {
-                                canvas.drawCircle(cx, yOf(v), dp(2).toFloat(), indDotPaint)
+                                canvas.drawCircle(cx, yOf(v), rad, indDotPaint)
                             }
                         }
                     } else {
                         indLinePaint.color = colInt
+                        indLinePaint.strokeWidth = pxW
                         val path = Path()
                         var started = false
                         for (i in vis.indices) {
-                            val cx = padL + (i + 0.5f) * step
-                            if (cx > w - padR - 2f) break
-                            val si = (startIdx + i) - (total - slen)
+                            val gIdx = startIdx + i
+                            val cx = xOfBar(gIdx)
+                            if (cx < padL - step || cx > rightEdgeX + step) continue
+                            val si = gIdx - (total - slen)
                             val v = if (si in 0 until slen) ln.values[si] else null
                             if (v != null) {
                                 val yy = yOf(v)
@@ -3991,13 +5270,127 @@ class MainActivity : AppCompatActivity() {
                                 } else {
                                     path.lineTo(cx, yy)
                                 }
-                            } else if (ind.style != "section") {
+                            } else if (ln.style != "section") {
                                 started = false
                             }
                         }
                         canvas.drawPath(path, indLinePaint)
                     }
                 }
+            }
+
+            // Draw MT5 Mirror Chart Objects (H, V, T, R, X, A/AU/AD)
+            if (mirrorObjs.isNotEmpty()) {
+                val tfSec = tfSeconds(tf)
+                val farRight = rightEdgeX + step
+                for (mo in mirrorObjs) {
+                    val colInt = parseSafeColor(mo.colorHex, "#38BDF8")
+                    val pxW = max(1.5f, mo.width.toFloat() * density * 0.7f)
+                    mirrorStrokePaint.color = colInt
+                    mirrorStrokePaint.strokeWidth = pxW
+                    mirrorStrokePaint.pathEffect = mirrorDashEffect(mo.style)
+                    val x1 = xOfPos(barPosForTime(mo.t1, tfSec))
+                    val y1 = yOf(mo.p1).coerceIn(padT - 2000f, padT + mainH + 2000f)
+                    when (mo.tag) {
+                        "H" -> {
+                            canvas.drawLine(padL, y1, rightEdgeX, y1, mirrorStrokePaint)
+                        }
+                        "V" -> {
+                            if (x1 in (padL - step)..(rightEdgeX + step)) {
+                                canvas.drawLine(x1, padT, x1, padT + mainH, mirrorStrokePaint)
+                            }
+                        }
+                        "T" -> {
+                            var sx1 = x1
+                            var sy1 = y1
+                            var sx2 = xOfPos(barPosForTime(mo.t2, tfSec))
+                            var sy2 = yOf(mo.p2).coerceIn(padT - 2000f, padT + mainH + 2000f)
+                            if (sx2 < sx1) {
+                                val tx = sx1; val ty = sy1
+                                sx1 = sx2; sy1 = sy2
+                                sx2 = tx; sy2 = ty
+                            }
+                            if (mo.ray && sx2 > sx1) {
+                                val slope = (sy2 - sy1) / (sx2 - sx1)
+                                sy2 = sy1 + slope * (farRight - sx1)
+                                sx2 = farRight
+                            }
+                            if (max(sx1, sx2) >= padL && min(sx1, sx2) <= farRight) {
+                                canvas.drawLine(sx1, sy1, sx2, sy2, mirrorStrokePaint)
+                            }
+                        }
+                        "R" -> {
+                            var x2 = xOfPos(barPosForTime(mo.t2, tfSec))
+                            val y2 = yOf(mo.p2).coerceIn(padT - 2000f, padT + mainH + 2000f)
+                            if (mo.ray) x2 = max(x2, farRight)
+                            val xa = min(x1, x2)
+                            val xb = max(x1, x2)
+                            val ya = min(y1, y2)
+                            val yb = max(y1, y2)
+                            if (xb >= padL && xa <= farRight) {
+                                if (mo.fill) {
+                                    mirrorFillPaint.color = Color.argb(56, Color.red(colInt), Color.green(colInt), Color.blue(colInt))
+                                    canvas.drawRect(xa, ya, xb, yb, mirrorFillPaint)
+                                }
+                                canvas.drawRect(xa, ya, xb, yb, mirrorStrokePaint)
+                            }
+                        }
+                        "X" -> {
+                            val txt = mo.text.trim()
+                            if (txt.isNotEmpty() && x1 in padL..rightEdgeX) {
+                                mirrorTextPaint.color = colInt
+                                canvas.drawText(txt.take(60), x1 + dp(3), y1, mirrorTextPaint)
+                            }
+                        }
+                        "A", "AU", "AD" -> {
+                            if (x1 in padL..rightEdgeX) {
+                                val symT = when (mo.tag) {
+                                    "AU" -> "▲"
+                                    "AD" -> "▼"
+                                    else -> "◆"
+                                }
+                                mirrorArrowPaint.color = colInt
+                                canvas.drawText(symT, x1, y1 + dp(3), mirrorArrowPaint)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Draw Active Smart Watch Trade Levels & Zones (controlled by showWatchTrades & per-plan hiddenOnChart)
+            if (showWatchTrades) {
+                val symUp = sym.uppercase(Locale.US)
+                for (wp in watchPlans) {
+                    if (!wp.active || wp.hiddenOnChart || wp.symbol.uppercase(Locale.US) != symUp || wp.state in listOf("cancelled", "done", "sl")) continue
+                    val zlo = wp.zoneLo
+                    val zhi = wp.zoneHi
+                    if (zlo != null && zhi != null && zhi - zlo > 1e-9 && zhi >= pMin && zlo <= pMax) {
+                        val y1 = yOf(min(zhi, pMax))
+                        val y2 = yOf(max(zlo, pMin))
+                        canvas.drawRect(padL, y1, rightEdgeX, y2, watchZonePaint)
+                    }
+                    for (lv in wp.levels) {
+                        if (lv.price !in pMin..pMax) continue
+                        val yy = yOf(lv.price)
+                        val colInt = parseSafeColor(lv.colorHex, "#A78BFA")
+                        watchLinePaint.color = colInt
+                        legendPaint.color = colInt
+                        canvas.drawLine(padL, yy, rightEdgeX, yy, watchLinePaint)
+                        canvas.drawText("${lv.label} ${String.format(Locale.US, fmt, lv.price)}", padL + dp(6), yy - dp(3), legendPaint)
+                    }
+                }
+            }
+
+            if (bid > 0 && bid in pMin..pMax) {
+                val yb = yOf(bid)
+                canvas.drawLine(padL, yb, rightEdgeX, yb, bidLinePaint)
+            }
+
+            canvas.restore()
+
+            // Time labels on bottom axis
+            for ((tx, tLbl) in timeLabels) {
+                canvas.drawText(tLbl, tx - dp(14), h - dp(8), axisTextPaint)
             }
 
             // Draw visible Sub-window Indicators
@@ -4032,13 +5425,16 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
+                    canvas.save()
+                    canvas.clipRect(padL, subTop, rightEdgeX, subTop + subH)
                     if (sind.histogram.isNotEmpty()) {
                         val hlen = sind.histogram.size
                         val zeroY = syOf(0.0.coerceIn(sMin, sMax))
                         for (i in vis.indices) {
-                            val cx = padL + (i + 0.5f) * step
-                            if (cx > w - padR - 2f) break
-                            val si = (startIdx + i) - (total - hlen)
+                            val gIdx = startIdx + i
+                            val cx = xOfBar(gIdx)
+                            if (cx < padL - step || cx > rightEdgeX + step) continue
+                            val si = gIdx - (total - hlen)
                             val hv = if (si in 0 until hlen) sind.histogram[si] else null
                             if (hv != null) {
                                 val hy = syOf(hv)
@@ -4048,31 +5444,50 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    val sLines = listOf(IndicatorLineSeries(sind.colorHex, sind.values)) + sind.extraLines
+                    val sLines = (if (sind.values.isNotEmpty()) listOf(IndicatorLineSeries(sind.colorHex, sind.values, sind.style, sind.width)) else emptyList()) + sind.extraLines
                     for (sl in sLines) {
                         val alen = sl.values.size
-                        indLinePaint.color = parseSafeColor(sl.colorHex, sind.colorHex)
-                        val path = Path()
-                        var started = false
-                        for (i in vis.indices) {
-                            val cx = padL + (i + 0.5f) * step
-                            if (cx > w - padR - 2f) break
-                            val si = (startIdx + i) - (total - alen)
-                            val v = if (si in 0 until alen) sl.values[si] else null
-                            if (v != null) {
-                                val yy = syOf(v)
-                                if (!started) {
-                                    path.moveTo(cx, yy)
-                                    started = true
-                                } else {
-                                    path.lineTo(cx, yy)
-                                }
-                            } else if (sind.style != "section") {
-                                started = false
+                        if (alen == 0) continue
+                        val colInt = parseSafeColor(sl.colorHex, sind.colorHex)
+                        val pxW = max(1.5f, sl.width * density * 0.70f)
+                        if (sl.style == "dots") {
+                            indDotPaint.color = colInt
+                            val rad = max(dp(2).toFloat(), sl.width * density * 0.85f)
+                            for (i in vis.indices) {
+                                val gIdx = startIdx + i
+                                val cx = xOfBar(gIdx)
+                                if (cx < padL - step || cx > rightEdgeX + step) continue
+                                val si = gIdx - (total - alen)
+                                val v = if (si in 0 until alen) sl.values[si] else null
+                                if (v != null) canvas.drawCircle(cx, syOf(v), rad, indDotPaint)
                             }
+                        } else {
+                            indLinePaint.color = colInt
+                            indLinePaint.strokeWidth = pxW
+                            val path = Path()
+                            var started = false
+                            for (i in vis.indices) {
+                                val gIdx = startIdx + i
+                                val cx = xOfBar(gIdx)
+                                if (cx < padL - step || cx > rightEdgeX + step) continue
+                                val si = gIdx - (total - alen)
+                                val v = if (si in 0 until alen) sl.values[si] else null
+                                if (v != null) {
+                                    val yy = syOf(v)
+                                    if (!started) {
+                                        path.moveTo(cx, yy)
+                                        started = true
+                                    } else {
+                                        path.lineTo(cx, yy)
+                                    }
+                                } else if (sl.style != "section") {
+                                    started = false
+                                }
+                            }
+                            canvas.drawPath(path, indLinePaint)
                         }
-                        canvas.drawPath(path, indLinePaint)
                     }
+                    canvas.restore()
                 }
                 legendPaint.color = Color.parseColor("#94A3B8")
                 canvas.drawText(subInds.joinToString(" | ") { it.name }, padL + dp(6), subTop + dp(12), legendPaint)
@@ -4088,40 +5503,29 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // Bid tag + Candle close countdown badge on right price axis
+            val cdTxt = formatCandleCountdown()
             if (bid > 0 && bid in pMin..pMax) {
                 val yb = yOf(bid)
-                canvas.drawLine(padL, yb, w - padR, yb, bidLinePaint)
                 canvas.drawRect(w - padR + 2f, yb - dp(9), w - 2f, yb + dp(9), bidTagPaint)
                 canvas.drawText(String.format(Locale.US, fmt, bid), w - padR + dp(5), yb + dp(3), bidTagTextPaint)
+                if (cdTxt.isNotEmpty()) {
+                    val cTop = min(padT + mainH - dp(15), yb + dp(10))
+                    canvas.drawRect(w - padR + 2f, cTop, w - 2f, cTop + dp(14), cdTagPaint)
+                    canvas.drawText("⏱ $cdTxt", w - padR + dp(5), cTop + dp(10), cdTagTextPaint)
+                }
+            } else if (cdTxt.isNotEmpty()) {
+                val cTop = padT + mainH - dp(16)
+                canvas.drawRect(w - padR + 2f, cTop, w - 2f, cTop + dp(14), cdTagPaint)
+                canvas.drawText("⏱ $cdTxt", w - padR + dp(5), cTop + dp(10), cdTagTextPaint)
             }
 
-            // Draw Active Smart Watch Trade Levels & Zones for current symbol
-            val symUp = sym.uppercase(Locale.US)
-            for (wp in watchPlans) {
-                if (!wp.active || wp.symbol.uppercase(Locale.US) != symUp || wp.state in listOf("cancelled", "done", "sl")) continue
-                val zlo = wp.zoneLo
-                val zhi = wp.zoneHi
-                if (zlo != null && zhi != null && zhi - zlo > 1e-9 && zhi >= pMin && zlo <= pMax) {
-                    val y1 = yOf(min(zhi, pMax))
-                    val y2 = yOf(max(zlo, pMin))
-                    canvas.drawRect(padL, y1, w - padR, y2, watchZonePaint)
-                }
-                for (lv in wp.levels) {
-                    if (lv.price !in pMin..pMax) continue
-                    val yy = yOf(lv.price)
-                    val colInt = parseSafeColor(lv.colorHex, "#A78BFA")
-                    watchLinePaint.color = colInt
-                    legendPaint.color = colInt
-                    canvas.drawLine(padL, yy, w - padR, yy, watchLinePaint)
-                    canvas.drawText("${lv.label} ${String.format(Locale.US, fmt, lv.price)}", padL + dp(6), yy - dp(3), legendPaint)
-                }
-            }
-
-            if (crossX in padL..(w - padR) && crossY in padT..(h - padB)) {
-                val idx = ((crossX - padL) / step).toInt().coerceIn(0, vis.size - 1)
-                val sx = padL + (idx + 0.5f) * step
+            if (crossX in padL..rightEdgeX && crossY in padT..(h - padB)) {
+                val idxF = rightIdxF - (rightEdgeX - crossX) / step
+                val gIdx = idxF.toInt().coerceIn(0, total - 1)
+                val sx = xOfBar(gIdx).coerceIn(padL, rightEdgeX)
                 canvas.drawLine(sx, padT, sx, h - padB, crossPaint)
-                canvas.drawLine(padL, crossY, w - padR, crossY, crossPaint)
+                canvas.drawLine(padL, crossY, rightEdgeX, crossY, crossPaint)
             }
         }
     }
